@@ -1,0 +1,23 @@
+from Majority.Assembly use table
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleAssembly.Operands use invert
+from RattleAssembly.State use size64
+from RattleAssembly.Wide use by_table
+from native.Bits use
+    bit_not_of_lt, test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or, zero-test_bit
+from std.Bool use cond, not
+from std.Path use ◌≡◌
+
+flip : (a i : ℕ) → a < 2 ^ 64 → i < 64 → test_bit (invert size64 a) i ≡ not (test_bit a i)
+flip a i ha hi = rw (← bit_not_of_lt 64 a ha, test_bit-bit_not) grind_qf
+
+pub select : (a b x i : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → x < 2 ^ 64
+    → i < 64
+    → test_bit (by_table size64 table 8 a b x) i ≡ cond (test_bit x i) (test_bit b i) (test_bit a i)
+select a b x i ha hb hx hi =
+    simp (test_bit-bit_and, test_bit-bit_or, zero-test_bit, flip a i ha hi, flip b i hb hi,
+        flip x i hx hi)
+      grind_qf

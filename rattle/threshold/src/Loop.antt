@@ -1,0 +1,324 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleAssembly.Machine use Memory, after_label, branches, jumps, passes, performs
+from RattleAssembly.Notation use
+    add, below, below_or_equal, cmp, equal, imm, jcc, jmp, label, r10, r11, r9, sub
+from RattleAssembly.State use Registers
+use Threshold.Assembly as A
+from Threshold.Assembly use Code
+from Threshold.Flow use
+    Frame, Go, Here, Job, Table, calc, held, link, mask-keep, move, pure-run, reflex, step
+from Threshold.Groups use
+    Full, Lower, before-nib, before-pair, combine, deposit, keep-byte, keep-nib, lower-link, one,
+    same-link, start2, start4, start8
+from Threshold.Lanes use File
+from Threshold.Model use Bytes, Masks, Nibs, Pairs, high-chain
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Explicit suffixes. Resolving labels is checked by reduction at each
+-- final code list, so a stale branch destination cannot satisfy Links.
+abbrev pub eight : Code → Code
+eight tail = A.nibbles ++ (label 9 ∷ tail)
+
+abbrev pub seven : Code → Code
+seven tail =
+    A.pairs
+    ++ [ cmp r11 (imm 3), jcc below_or_equal 8, sub r11 (imm 3), add r10 (imm 24), jmp 6, label 8 ]
+    ++ eight tail
+
+abbrev third : Code → Code
+third tail = A.one 2 ++ (label 7 ∷ seven tail)
+
+abbrev second : Code → Code
+second tail = A.one 1 ++ [ cmp r11 (imm 2), jcc equal 7 ] ++ third tail
+
+abbrev pub six : Code → Code
+six tail = A.clear 12 2 ++ A.one 0 ++ [ cmp r11 (imm 1), jcc equal 7 ] ++ second tail
+
+abbrev pub five : Code → Code
+five tail = [ cmp r11 (imm 0), jcc equal 9 ] ++ A.clear 8 4 ++ (label 6 ∷ six tail)
+
+abbrev advance : Code → Code
+advance tail = A.nibbles ++ [ add r10 (imm 120), sub r11 (imm 15), jmp 4, label 5 ] ++ five tail
+
+abbrev pub four : Code → Code → Code
+four full tail = [ cmp r11 (imm 15), jcc below 5 ] ++ (full ++ advance tail)
+
+pub record Links (code full tail : Code) : Type 0 where
+  pub l4 : after_label 4 code ≡ four full tail
+  pub l5 : after_label 5 code ≡ five tail
+  pub l6 : after_label 6 code ≡ six tail
+  pub l7 : after_label 7 code ≡ seven tail
+  pub l8 : after_label 8 code ≡ eight tail
+  pub l9 : after_label 9 code ≡ tail
+
+pub preserve : (s t : Registers) → Frame s t → held s t
+preserve s t h = (λ r a b. h.0 r a, h.1)
+
+pub bridge : (s t u : Registers) → held s t → held t u → held s u
+bridge s t u f g = (λ r a b. g.0 r a b ∙ f.0 r a b, high-chain u.vector t.vector s.vector g.1 f.1)
+
+-- A conditional trio advances the input by one, two or three loads.
+abbrev AtSeven : Job → Code → Memory → Registers → File → ℕ → ℕ → Type 0
+AtSeven j tail m s x d left =
+    (k : ℕ)
+    → k ≤ 3
+    → k ≤ left
+    → (left ≤ 3 → k ≡ left)
+    → (3 < left → k ≡ 3)
+    → (t : Registers) → Frame s t
+    → Lower s.vector t.vector
+    → Pairs t.vector x d k
+    → Go j (seven tail) t m
+
+third-step : (j : Job) (m : Memory) (b : Table j m) (tail : Code) (s u : Registers) (d left : ℕ)
+    → Here b d s
+    → d + left ≤ b.end
+    → 3 ≤ left
+    → Masks s.vector
+    → Frame s u
+    → Lower s.vector u.vector
+    → Pairs u.vector b.x d 2
+    → AtSeven j tail m s b.x d left
+    → Go j (third tail) u m
+third-step j m b tail s u d left pos fits three masks fr low inv k =
+    let p =
+      one j m b u d 2 d 2 (move b d s u pos fr.0) omega refl omega (mask-keep s u masks fr) inv in
+    p.1 (label 7 ∷ seven tail) (
+      passes (
+        k 3 omega omega (λ small. omega) (λ _. refl) p.0 (link s u p.0 fr p.2)
+          (lower-link s.vector u.vector p.0.vector low p.3) p.4))
+
+second-step : (j : Job) (m : Memory) (b : Table j m) (tail : Code) (s u : Registers) (d left : ℕ)
+    → after_label 7 j.code ≡ seven tail
+    → Here b d s
+    → s.general r11 ≡ left
+    → d + left ≤ b.end
+    → 2 ≤ left
+    → Masks s.vector
+    → Frame s u
+    → Lower s.vector u.vector
+    → Pairs u.vector b.x d 1
+    → AtSeven j tail m s b.x d left
+    → Go j (second tail) u m
+second-step j m b tail s u d left target pos rem fits two masks fr low inv k =
+    let p =
+      one j m b u d 1 d 1 (move b d s u pos fr.0) omega refl omega (mask-keep s u masks fr) inv in
+    let a = p.0 in
+    let v = step (cmp r11 (imm 2)) a in
+    let g = link s u a fr p.2 in
+    let kept = lower-link s.vector u.vector a.vector low p.3 in
+    let cases : (left ≡ 2) ⊎ (3 ≤ left) = omega in
+    p.1 ([ cmp r11 (imm 2), jcc equal 7 ] ++ third tail) (
+      performs v m (refl, refl)
+        (elim cases [
+          | inl last ↦
+              branches true (ap some (grind_qf (g.0 r11 omega)))
+                (rw target (k 2 omega omega (λ small. omega) (λ bad. absurd omega) v g kept p.4))
+          | inr more ↦
+              branches false (ap some (grind_qf (g.0 r11 omega)))
+                (third-step j m b tail s v d left pos fits more masks g kept p.4 k)
+        ]))
+
+trio : (j : Job) (m : Memory) (b : Table j m) (tail : Code) (s : Registers) (d left : ℕ)
+    → after_label 7 j.code ≡ seven tail
+    → Here b d s
+    → s.general r11 ≡ left
+    → d + left ≤ b.end
+    → 1 ≤ left
+    → Masks s.vector
+    → AtSeven j tail m s b.x d left
+    → Go j (six tail) s m
+trio j m b tail s d left target pos rem fits nonempty masks k =
+    let u = calc (A.clear 12 2) s in
+    let init = start2 s b.x d in
+    let p = one j m b u d 0 d 0 pos omega refl omega masks init.1 in
+    let a = p.0 in
+    let v = step (cmp r11 (imm 1)) a in
+    let g = link s u a (λ r hr. refl, (refl, refl, refl, refl, refl, refl)) p.2 in
+    let kept = lower-link s.vector u.vector a.vector init.0 p.3 in
+    let cases : (left ≡ 1) ⊎ (2 ≤ left) = omega in
+    let rest = [ cmp r11 (imm 1), jcc equal 7 ] ++ second tail in
+    pure-run j (A.clear 12 2) s m (tt, (tt, tt)) (A.one 0 ++ rest)
+      (p.1 rest (
+        performs v m (refl, refl)
+          (elim cases [
+            | inl last ↦
+                branches true (ap some (grind_qf (g.0 r11 omega)))
+                  (rw target (k 1 omega omega (λ small. omega) (λ bad. absurd omega) v g kept p.4))
+            | inr more ↦
+                branches false (ap some (grind_qf (g.0 r11 omega)))
+                  (second-step j m b tail s v d left target pos rem fits more masks g kept p.4 k)
+          ])))
+
+abbrev pub Continue : Job → Code → Memory → Registers → File → ℕ → ℕ → Type 0
+Continue j tail m s x d n = (t : Registers) → held s t → Bytes t.vector x d n → Go j tail t m
+
+abbrev change : Code
+change = [ sub r11 (imm 3), add r10 (imm 24) ]
+
+pub bump : (s : Registers) (k n : ℕ) → held s (calc [ sub r11 (imm k), add r10 (imm n) ] s)
+bump s k n = (λ r hr skip. grind_qf, (refl, refl, refl, refl, refl, refl))
+
+sixes :
+    (fuel : ℕ) (j : Job) (full tail : Code) (m : Memory) (b : Table j m) (s : Registers)
+    (d n size u left : ℕ)
+    → left < fuel
+    → 1 ≤ left
+    → u + left ≡ size
+    → size < 15
+    → n + size ≤ 255
+    → d + n + size ≤ b.end
+    → Links j.code full tail
+    → Here b (d + n + u) s
+    → s.general r11 ≡ left
+    → Masks s.vector
+    → Bytes s.vector b.x d n
+    → Nibs s.vector b.x (d + n) u
+    → Continue j tail m s b.x d (n + size)
+    → Go j (six tail) s m
+sixes zero j full tail m b s d n size u left bound _ _ _ _ _ _ _ _ _ _ _ _ = absurd omega
+sixes (suc f) j full tail m b s d n size u left bound nonempty total lt fits end links pos rem masks
+      bytes0 nib k =
+    trio j m b tail s (d + n + u) left links.l7 pos rem omega nonempty masks
+      λ a ha le last more t fr low pairs.
+        let h = mask-keep s t masks fr in
+        let inv =
+          combine t b.x (d + n) u a omega ha h (keep-nib s.vector t.vector b.x (d + n) u low nib)
+            pairs in
+        let v = calc (A.pairs ++ [ cmp r11 (imm 3) ]) t in
+        let reg : v.general r11 ≡ left = fr.0 r11 omega ∙ rem in
+        let kept =
+          keep-byte s.vector v.vector b.x d n (same-link s.vector t.vector v.vector low.0 inv.0)
+            bytes0 in
+        let cases : (left ≤ 3) ⊎ (3 < left) = omega in
+        pure-run j A.pairs t m (before-pair t)
+          ([ cmp r11 (imm 3), jcc below_or_equal 8 ] ++ change ++ [ jmp 6, label 8 ] ++ eight tail)
+          (performs v m (refl, refl)
+            (elim cases [
+              | inl small ↦
+                  let eq : u + a ≡ size = omega (last small) in
+                  let result = deposit v b.x d n size omega omega h kept (rw (sym eq) inv.1) in
+                  branches true (ap some grind_qf) (
+                    rw links.l8 (
+                      pure-run j A.nibbles v m (before-nib v) (label 9 ∷ tail)
+                        (passes (k (calc A.nibbles v) (preserve s t fr) result))))
+              | inr big ↦
+                  let w = calc change v in
+                  let eq = more big in
+                  let loc : Here b (d + n + (u + a)) w =
+                    (omega (fr.0 r10 omega, pos.0), fr.0 r9 omega ∙ pos.1) in
+                  let g = bridge s v w (preserve s t fr) (bump v 3 24) in
+                  branches false (ap some grind_qf) (
+                    pure-run j change v m (tt, (tt, tt)) ([ jmp 6, label 8 ] ++ eight tail)
+                      (jumps (
+                        rw links.l6 (
+                          sixes f j full tail m b w d n size (u + a) (left - 3) omega omega omega lt
+                            fits end links loc omega h kept inv.1
+                            λ z hz res. k z (bridge s w z g hz) res))))
+            ]))
+
+fives : (j : Job) (full tail : Code) (m : Memory) (b : Table j m) (s : Registers) (d n left : ℕ)
+    → left < 15
+    → n + left ≤ 255
+    → d + n + left ≤ b.end
+    → Links j.code full tail
+    → Here b (d + n) s
+    → s.general r11 ≡ left
+    → Masks s.vector
+    → Bytes s.vector b.x d n
+    → Continue j tail m s b.x d (n + left)
+    → Go j (five tail) s m
+fives j full tail m b s d n left lt fits end links pos rem masks inv k =
+    let v = step (cmp r11 (imm 0)) s in
+    let cases : (left ≡ 0) ⊎ (1 ≤ left) = omega in
+    performs v m (refl, refl)
+      (elim cases [
+        | inl last ↦
+            let eq : n + left ≡ n = omega in
+            branches true (ap some grind_qf)
+              (rw links.l9 (k v (preserve s s (reflex s)) (rw eq inv)))
+        | inr more ↦
+            let w = calc (A.clear 8 4) v in
+            let init = start4 v b.x (d + n) in
+            let eq : d + n + 0 ≡ d + n = omega in
+            branches false (ap some grind_qf) (
+              pure-run j (A.clear 8 4) v m (tt, (tt, (tt, (tt, tt)))) (label 6 ∷ six tail)
+                (passes (
+                  sixes 15 j full tail m b w d n left 0 left lt more omega lt fits end links
+                    (rw eq pos) rem masks (keep-byte s.vector w.vector b.x d n init.0 inv) init.1
+                    k)))
+      ])
+
+fours :
+    (fuel : ℕ) (j : Job) (full tail : Code) (m : Memory) (b : Table j m) (s : Registers)
+    (d n left : ℕ)
+    → left < fuel
+    → n + left ≤ 255
+    → d + n + left ≤ b.end
+    → Links j.code full tail
+    → Full full
+    → Here b (d + n) s
+    → s.general r11 ≡ left
+    → Masks s.vector
+    → Bytes s.vector b.x d n
+    → Continue j tail m s b.x d (n + left)
+    → Go j (four full tail) s m
+fours zero j full tail m b s d n left bound _ _ _ _ _ _ _ _ _ = absurd omega
+fours (suc f) j full tail m b s d n left bound fits end links pack pos rem masks inv k =
+    let v = step (cmp r11 (imm 15)) s in
+    let cases : (left < 15) ⊎ (15 ≤ left) = omega in
+    performs v m (refl, refl)
+      (elim cases [
+        | inl last ↦
+            branches true (ap some grind_qf) (
+              rw links.l5
+                (fives j full tail m b v d n left last fits end links pos rem masks inv k))
+        | inr more ↦
+            let p = pack j m b v (d + n) pos omega masks in
+            let t = p.0 in
+            let h = mask-keep v t masks p.2 in
+            let res =
+              deposit t b.x d n 15 omega omega h (keep-byte s.vector t.vector b.x d n p.3 inv)
+                p.4 in
+            let u = calc A.nibbles t in
+            let inc = [ add r10 (imm 120), sub r11 (imm 15) ] in
+            let w = calc inc u in
+            let loc : Here b (d + (n + 15)) w =
+              (omega (p.2.0 r10 omega, pos.0), p.2.0 r9 omega ∙ pos.1) in
+            let eq : n + left ≡ n + 15 + (left - 15) = omega in
+            let g : held u w = (λ r hr skip. grind_qf, (refl, refl, refl, refl, refl, refl)) in
+            let next = bridge s t w (preserve s t p.2) g in
+            branches false (ap some grind_qf) (
+              p.1 (advance tail) (
+                pure-run j A.nibbles t m (before-nib t) (inc ++ [ jmp 4, label 5 ] ++ five tail) (
+                  pure-run j inc u m (tt, (tt, tt)) ([ jmp 4, label 5 ] ++ five tail)
+                    (jumps (
+                      rw links.l4 (
+                        fours f j full tail m b w d (n + 15) (left - 15) omega omega omega links
+                          pack loc (omega (p.2.0 r11 omega)) h res
+                          λ z hz result. k z (bridge s w z next hz) (rw eq result)))))))
+      ])
+
+pub count : (j : Job) (full tail : Code) (m : Memory) (b : Table j m) (s : Registers) (d n : ℕ)
+    → n ≤ 255
+    → d + n ≤ b.end
+    → Links j.code full tail
+    → Full full
+    → Here b d s
+    → s.general r11 ≡ n
+    → Masks s.vector
+    → Continue j tail m s b.x d n
+    → Go j (A.clear 0 8 ++ (label 4 ∷ four full tail)) s m
+count j full tail m b s d n fits end links pack pos rem masks k =
+    let w = calc (A.clear 0 8) s in
+    let eq : d + 0 ≡ d = omega in
+    let e : n ≡ 0 + n = omega in
+    pure-run j (A.clear 0 8) s m (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt))))))))
+      (label 4 ∷ four full tail)
+      (passes (
+        fours 256 j full tail m b w d 0 n omega omega omega links pack (rw eq pos) rem masks
+          (start8 s b.x d) λ z hz result. k z hz (rw e result)))

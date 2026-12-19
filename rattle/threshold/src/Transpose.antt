@@ -1,0 +1,170 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleAssembly.Notation use size32, size64, size8
+from RattleAssembly.Proofs.Lanes use lane-lt
+from RattleAssembly.State use Registers
+use Threshold.Assembly as A
+from Threshold.Assembly use Code, mask1, mask2
+from Threshold.Carry use Binary, binary
+from Threshold.Flow use Frame, calc, chain, link, mask-keep, pure-run
+from Threshold.Groups use Full, Same, same-link
+from Threshold.Lanes use
+    File, byte, lane-bit, rep, select1, select2, shift-l, shift-r, shl, shr, swapped-bit, tri,
+    tri-bit
+from Threshold.Model use Masks, Nibs, nib-at, tab4, tab8
+from Threshold.Tables use val
+from native.Bits use test_bit
+from native.Bool use eq_of_all_below, eqb, ltb
+from std.Bool use cond, false, true
+from std.List use ◌++◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev lo : ℕ → ℕ → ℕ → ℕ → ℕ
+lo n m a b = tri A.join_table a (shl b n) (rep size32 m)
+
+abbrev hi : ℕ → ℕ → ℕ → ℕ → ℕ
+hi n m a b = tri A.swap_table b (shr size64 a n) (rep size32 m)
+
+pick100 : (a b j : ℕ) → j < 512 → j % 2 < 1 → test_bit (lo 1 mask1 a b) j ≡ test_bit a j
+pick100 a b j hj h =
+    let use-it : ltb (j % 2) 1 ≡ true = grind_qf in rw (tri-bit _ _ mask1 j hj, select1 j, use-it)
+
+pick101 : (a b j : ℕ) → j < 512 → 1 ≤ j % 2 → test_bit (lo 1 mask1 a b) j ≡ test_bit b (j - 1)
+pick101 a b j hj h =
+    let use-it : ltb (j % 2) 1 ≡ false = grind_qf in
+    rw (tri-bit _ _ mask1 j hj, select1 j, use-it, shift-l _ 1 j hj omega)
+
+pick110 : (a b j : ℕ) → j < 512 → j % 2 < 1 → test_bit (hi 1 mask1 a b) j ≡ test_bit a (j + 1)
+pick110 a b j hj h =
+    let use-it : ltb (j % 2) 1 ≡ true = grind_qf in
+    rw (swapped-bit _ _ mask1 j hj, select1 j, use-it, shift-r _ 1 j hj omega)
+
+pick111 : (a b j : ℕ) → j < 512 → 1 ≤ j % 2 → test_bit (hi 1 mask1 a b) j ≡ test_bit b j
+pick111 a b j hj h =
+    let use-it : ltb (j % 2) 1 ≡ false = grind_qf in
+    rw (swapped-bit _ _ mask1 j hj, select1 j, use-it)
+
+pick200 : (a b j : ℕ) → j < 512 → j % 4 < 2 → test_bit (lo 2 mask2 a b) j ≡ test_bit a j
+pick200 a b j hj h =
+    let use-it : ltb (j % 4) 2 ≡ true = grind_qf in rw (tri-bit _ _ mask2 j hj, select2 j, use-it)
+
+pick201 : (a b j : ℕ) → j < 512 → 2 ≤ j % 4 → test_bit (lo 2 mask2 a b) j ≡ test_bit b (j - 2)
+pick201 a b j hj h =
+    let use-it : ltb (j % 4) 2 ≡ false = grind_qf in
+    rw (tri-bit _ _ mask2 j hj, select2 j, use-it, shift-l _ 2 j hj omega)
+
+pick210 : (a b j : ℕ) → j < 512 → j % 4 < 2 → test_bit (hi 2 mask2 a b) j ≡ test_bit a (j + 2)
+pick210 a b j hj h =
+    let use-it : ltb (j % 4) 2 ≡ true = grind_qf in
+    rw (swapped-bit _ _ mask2 j hj, select2 j, use-it, shift-r _ 2 j hj omega)
+
+pick211 : (a b j : ℕ) → j < 512 → 2 ≤ j % 4 → test_bit (hi 2 mask2 a b) j ≡ test_bit b j
+pick211 a b j hj h =
+    let use-it : ltb (j % 4) 2 ≡ false = grind_qf in
+    rw (swapped-bit _ _ mask2 j hj, select2 j, use-it)
+
+abbrev mix : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+mix w m r a b = cond (eqb r 0) (lo w m a b) (hi w m a b)
+
+abbrev out : File → ℕ → ℕ
+out z r = mix 2 mask2 (r / 2) (mix 1 mask1 (r % 2) (z 8) (z 9)) (mix 1 mask1 (r % 2) (z 10) (z 11))
+
+route : (z : File) (r k i : ℕ)
+    → r < 4
+    → k < 128
+    → i < 4
+    → test_bit (out z r) (4 * k + i) ≡ test_bit (z (8 + i)) (4 * k + r)
+route z r k i hr hk hi' =
+    tab4 (λ a. (b : ℕ) → b < 4 → test_bit (out z a) (4 * k + b) ≡ test_bit (z (8 + b)) (4 * k + a))
+      (tab4 (λ b. test_bit (out z 0) (4 * k + b) ≡ test_bit (z (8 + b)) (4 * k + 0))
+        (rw (pick200 _ _ _ omega omega, pick100 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick200 _ _ _ omega omega, pick101 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick201 _ _ _ omega omega, pick100 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick201 _ _ _ omega omega, pick101 _ _ _ omega omega) (ap (test_bit _) omega)))
+      (tab4 (λ b. test_bit (out z 1) (4 * k + b) ≡ test_bit (z (8 + b)) (4 * k + 1))
+        (rw (pick200 _ _ _ omega omega, pick110 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick200 _ _ _ omega omega, pick111 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick201 _ _ _ omega omega, pick110 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick201 _ _ _ omega omega, pick111 _ _ _ omega omega) (ap (test_bit _) omega)))
+      (tab4 (λ b. test_bit (out z 2) (4 * k + b) ≡ test_bit (z (8 + b)) (4 * k + 2))
+        (rw (pick210 _ _ _ omega omega, pick100 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick210 _ _ _ omega omega, pick101 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick211 _ _ _ omega omega, pick100 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick211 _ _ _ omega omega, pick101 _ _ _ omega omega) (ap (test_bit _) omega)))
+      (tab4 (λ b. test_bit (out z 3) (4 * k + b) ≡ test_bit (z (8 + b)) (4 * k + 3))
+        (rw (pick210 _ _ _ omega omega, pick110 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick210 _ _ _ omega omega, pick111 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick211 _ _ _ omega omega, pick110 _ _ _ omega omega) (ap (test_bit _) omega))
+        (rw (pick211 _ _ _ omega omega, pick111 _ _ _ omega omega) (ap (test_bit _) omega)))
+      r hr i hi'
+
+unpack : (y : ℕ)
+    → y < 256
+    → y ≡ val (test_bit y 0)
+        + 2 * val (test_bit y 1)
+        + 4 * val (test_bit y 2)
+        + 8 * val (test_bit y 3)
+        + 16
+          * (val (test_bit y 4)
+              + 2 * val (test_bit y 5)
+              + 4 * val (test_bit y 6)
+              + 8 * val (test_bit y 7))
+unfolding test_bit
+unpack =
+    eq_of_all_below 256 (λ y. y)
+      (λ y.
+        val (test_bit y 0)
+        + 2 * val (test_bit y 1)
+        + 4 * val (test_bit y 2)
+        + 8 * val (test_bit y 3)
+        + 16
+          * (val (test_bit y 4)
+              + 2 * val (test_bit y 5)
+              + 4 * val (test_bit y 6)
+              + 8 * val (test_bit y 7)))
+      refl
+
+nibble : (z y x : File) (d r : ℕ) → r < 4 → Binary z x d → y (8 + r) ≡ out z r → nib-at y x d 15 r
+nibble z y x d r hr inv eq j hj =
+    let l : (i : ℕ) → i < 4 → test_bit (byte j (out z r)) i ≡ test_bit (z (8 + i)) (8 * j + r) =
+      λ i hi'.
+        let a : 8 * j + i ≡ 4 * (2 * j) + i = omega in
+        let b : 4 * (2 * j) + r ≡ 8 * j + r = omega in
+        lane-bit size8 _ j i omega ∙ rw (a, route z r (2 * j) i hr omega hi', b) in
+    let h : (i : ℕ)
+        → i < 4
+        → test_bit (byte j (out z r)) (i + 4) ≡ test_bit (z (8 + i)) (8 * j + r + 4) =
+      λ i hi'.
+        let a : 8 * j + (i + 4) ≡ 4 * (2 * j + 1) + i = omega in
+        let b : 4 * (2 * j + 1) + r ≡ 8 * j + r + 4 = omega in
+        lane-bit size8 _ j _ omega ∙ rw (a, route z r (2 * j + 1) i hr omega hi', b) in
+    rw (eq, unpack _ (lane-lt size8 _ _), l 0 omega, l 1 omega, l 2 omega, l 3 omega, h 0 omega,
+      h 1 omega, h 2 omega, h 3 omega, inv (8 * j + r) omega, inv (8 * j + r + 4) omega)
+
+abbrev rotations : Code
+rotations =
+    A.transpose 8 9 1 26 ++ A.transpose 10 11 1 26 ++ A.transpose 8 10 2 27 ++ A.transpose 9 11 2 27
+
+swizzled : (s : Registers) (x : File) (d : ℕ)
+    → Masks s.vector
+    → Binary s.vector x d
+    → let t = calc rotations s in Frame s t × Same s.vector t.vector × Nibs t.vector x d 15
+swizzled s x d masks inv =
+    let y = (calc rotations s).vector in
+    ((λ r hr. refl, (refl, refl, refl, refl, refl, refl)),
+      tab8 (λ r. y r ≡ s.vector r) refl refl refl refl refl refl refl refl,
+      tab4 (nib-at y x d 15) (nibble s.vector y x d 0 omega inv (rw (masks.0, masks.1)))
+        (nibble s.vector y x d 1 omega inv (rw (masks.0, masks.1)))
+        (nibble s.vector y x d 2 omega inv (rw (masks.0, masks.1)))
+        (nibble s.vector y x d 3 omega inv (rw (masks.0, masks.1))))
+
+pub carry-save : Full A.fast15
+carry-save j m b s d pos fits masks =
+    let p = binary j m b s d pos fits in
+    let t = p.0 in
+    let u = calc rotations t in
+    let q = swizzled t b.x d (mask-keep s t masks p.2) p.4 in
+    (u,
+      chain j (A.compile A.plan) rotations s m t m u m p.1 (
+        pure-run j rotations t m (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt,
+          (tt, (tt, (tt, tt))))))))))))))))),
+      link s t u p.2 q.0, same-link s.vector t.vector u.vector p.3 q.1, q.2)

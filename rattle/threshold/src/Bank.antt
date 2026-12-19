@@ -1,0 +1,160 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Machine use Memory, read, written
+from RattleAssembly.Notation use size16, size32, size8
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lanes, joined-lt, lane-joined
+from RattleAssembly.State use Size, bytes, joined, lane
+from Threshold.Contract use Call, Outside, Valid, Work, X, n, pool, scratch
+from Threshold.Flow use Limit
+from Threshold.Lanes use File, plus
+from Threshold.Model use bounded, cut, empty, tally
+from native.Bool use leb, ltb
+from native.Nat use mod-eq_of_lt, zero-div
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- Each 64-byte cell belongs to one of 16 chunks and one of 8 bit planes.
+-- Widening twice visits the four byte positions in order 0, 2, 1, 3.
+abbrev pub width : Bool → Size
+width l = cond l size32 size16
+
+abbrev pub B : Bool → ℕ
+B l = bytes (width l)
+
+abbrev pub first : Bool → ℕ → ℕ
+first l q = 8 * B l * q
+
+abbrev pub slots : Bool → ℕ
+slots l = first l 16
+
+abbrev pub stride : Bool → ℕ
+stride l = 512 * B l
+
+abbrev pub total : Bool → ℕ
+total l = 16 * stride l
+
+abbrev pub row : Bool → ℕ → ℕ → ℕ
+row l q r = first l q + B l * r
+
+abbrev pub address : Call → ℕ → ℕ
+address c i = scratch c + 64 * i
+
+abbrev pub peek : Call → Memory → ℕ → ℕ
+peek c m i = read (address c i) 64 m
+
+abbrev pub put : Call → Memory → ℕ → ℕ → Memory
+put c m i v = written (address c i) 64 v m
+
+abbrev pub index : Bool → ℕ → ℕ → ℕ
+index l i j = let a = i % B l in 8 * (B l * j + cond l (2 * (a % 2) + a / 2) a) + i / B l % 8
+
+abbrev pub input : Call → Bool → ℕ → File
+input c l i = X c (64 * (i / (8 * B l)))
+
+abbrev pub Cell : Call → Bool → ℕ → ℕ → ℕ → ℕ → Type 0
+Cell c l i d k v =
+    (j : ℕ) → j < 64 / B l → lane (width l) j v ≡ tally (input c l i) d k (index l i j)
+
+abbrev pub Progress : Call → Bool → Memory → ℕ → ℕ → ℕ → Type 0
+Progress c l m d k pos =
+    (i : ℕ) → i < slots l → Cell c l i 0 (cond (ltb i pos) (d + k) d) (peek c m i)
+
+abbrev pub Filled : Call → Bool → Memory → ℕ → Type 0
+Filled c l m d = (i : ℕ) → i < slots l → Cell c l i 0 d (peek c m i)
+
+pub begin : (c : Call) (l : Bool) (m : Memory) (d k : ℕ) → Filled c l m d → Progress c l m d k 0
+begin c l m d k h i hi = let no : ltb i 0 ≡ false = grind_qf in rw no (h i hi)
+
+pub complete : (c : Call) (l : Bool) (m : Memory) (d k : ℕ)
+    → Progress c l m d k (slots l)
+    → Filled c l m (d + k)
+complete c l m d k h i hi = let yes : ltb i (slots l) ≡ true = grind_qf in rw yes at (h i hi)
+
+pub pool-size : (l : Bool) → pool (width l) ≡ 64 * slots l
+pool-size true = refl
+pool-size false = refl
+
+pub positive : (l : Bool) → 0 < pool (width l)
+positive true = omega
+positive false = omega
+
+pub rights : (c : Call) (l : Bool) (i : ℕ)
+    → i < slots l
+    → (j : ℕ) → j < 64
+    → Work c (width l) (address c i + j)
+rights c l i hi j hj = (omega, omega (pool-size l))
+
+pub fits :
+    (c : Call) (l : Bool) → Valid c (width l) → (i : ℕ) → i < slots l → address c i + 64 ≤ Limit
+fits c l v i hi = omega (v.poolFits (positive l), pool-size l)
+
+pub read-back : (c : Call) (m : Memory) (i v : ℕ) → v < 2 ^ 512 → peek c (put c m i v) i ≡ v
+read-back c m i v hv =
+    let a = address c i in
+    let eq : read a 64 (put c m i v) ≡ joined size8 64 (λ k. lane size8 (0 + k) v) =
+      joined-cong size8 64 _ _ λ k hk.
+        let inside : (leb a (a + k) && ltb (a + k) (a + 64)) ≡ true = grind_qf in
+        let dist : a + k - a ≡ 0 + k = omega in rw (inside, dist) in
+    eq ∙ rw (joined-lanes size8 0 64 v) omega
+
+pub untouched : (c : Call) (m : Memory) (i v a : ℕ)
+    → (a < address c i) ⊎ (address c i + 64 ≤ a)
+    → put c m i v a ≡ m a
+untouched c m i v a skip =
+    let eq : (leb (address c i) a && ltb a (address c i + 64)) ≡ false = grind_qf in rw eq
+
+pub other :
+    (c : Call) (m : Memory) (i v a : ℕ) → (a < i) ⊎ (i < a) → peek c (put c m i v) a ≡ peek c m a
+other c m i v a skip = joined-cong size8 64 _ _ λ k hk. untouched c m i v (address c a + k) omega
+
+pub outside : (c : Call) (l : Bool) (m : Memory) (i v : ℕ)
+    → i < slots l
+    → Outside c (width l) m
+    → Outside c (width l) (put c m i v)
+outside c l m i v hi h a free =
+    let none : Work c (width l) a → ⊥ = λ at. free (inr at) in
+    untouched c m i v a (grind_qf (pool-size l)) ∙ h a free
+
+pub blank :
+    (c : Call) (l : Bool) (m : Memory) → ((i : ℕ) → i < slots l → peek c m i ≡ 0) → Filled c l m 0
+unfolding lane
+blank c l m h i hi j hj = rw (h i hi, zero-div, empty) omega
+
+pub plus-fits : (l : Bool) (x y : ℕ) → plus (width l) x y < 2 ^ 512
+plus-fits true x y = joined-lt size32 16 _
+plus-fits false x y = joined-lt size16 32 _
+
+sum : (c : Call) (l : Bool) (i d k x y : ℕ)
+    → Valid c (width l)
+    → d + k ≤ n c
+    → Cell c l i d k x
+    → Cell c l i 0 d y
+    → Cell c l i 0 (d + k) (plus (width l) x y)
+sum c l i d k x y v bound a b j hj =
+    let e : 0 + d ≡ d = omega in
+    rw (lane-joined (width l) j (64 / B l) _ hj, a j hj, b j hj, cut, e)
+      (mod-eq_of_lt (
+          omega (v.countFits, bounded (input c l i) d k (index l i j),
+            bounded (input c l i) 0 d (index l i j)))
+        ∙ omega)
+
+pub advance : (c : Call) (l : Bool) (m : Memory) (d k i x : ℕ)
+    → Valid c (width l)
+    → d + k ≤ n c
+    → i < slots l
+    → Progress c l m d k i
+    → Cell c l i d k x
+    → Progress c l (put c m i (plus (width l) x (peek c m i))) d k (i + 1)
+advance c l m d k i x v bound hi h a r hr =
+    let y = peek c m i in
+    let z = plus (width l) x y in
+    let cases : (r ≡ i) ⊎ ((r < i) ⊎ (i < r)) = omega in
+    elim cases [
+      | inl same ↦
+          let no : ltb i i ≡ false = grind_qf in
+          let yes : ltb i (i + 1) ≡ true = grind_qf in
+          rw (same, yes, read-back c m i z (plus-fits l x y))
+            (sum c l i d k x y v bound a (rw no at (h i hi)))
+      | inr skip ↦
+          let eq : ltb r (i + 1) ≡ ltb r i = grind_qf in rw (eq, other c m i z r skip) (h r hr)
+    ]

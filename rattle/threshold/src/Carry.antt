@@ -1,0 +1,153 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleAssembly.Machine use Memory
+from RattleAssembly.Notation use size64
+from RattleAssembly.Proofs.Lanes use lane-lt
+from RattleAssembly.State use Registers
+use Threshold.Assembly as A
+from Threshold.Assembly use Op, carry, compress, parity
+from Threshold.Flow use
+    Frame, Here, Job, Path, Table, calc, chain, fetch, link, move, pure-run, reflex
+from Threshold.Groups use Same, same-link
+from Threshold.Lanes use File, joined-bit, lane-bit, tri
+from Threshold.Model use tally
+from Threshold.Plan use count15, exact, run, value, write
+from Threshold.Tables use carry-bit, sum-bit, val
+from native.Bits use test_bit
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev live : List Op → Bool
+live [] = true
+live (A.read i r ∷ rest) = ltb i 15 && leb 8 r && ltb r 23 && live rest
+live (compress a b c ∷ rest) =
+    leb 8 a
+    && ltb a 23
+    && leb 8 b
+    && ltb b 23
+    && ltb c 23
+    && not (eqb a b)
+    && not (eqb a c)
+    && live rest
+
+abbrev pub bit : File → ℕ → ℕ → ℕ
+bit x i r = val (test_bit (x r) i)
+
+parity-value : (a b c i : ℕ)
+    → i < 512
+    → val (test_bit (tri parity a b c) i)
+      ≡ (val (test_bit a i) + val (test_bit b i) + val (test_bit c i)) % 2
+parity-value a b c i hi =
+    let idx : 64 * (i / 64) + i % 64 ≡ i = omega in
+    rw (joined-bit size64 8 _ i omega omega idx,
+      sum-bit _ _ _ _ (lane-lt size64 _ _) (lane-lt size64 _ _) (lane-lt size64 _ _) omega,
+      lane-bit size64 a _ _ omega, lane-bit size64 b _ _ omega, lane-bit size64 c _ _ omega, idx)
+
+carry-value : (a b c i : ℕ)
+    → i < 512
+    → val (test_bit (tri carry b a c) i)
+      ≡ (val (test_bit a i) + val (test_bit b i) + val (test_bit c i)) / 2
+carry-value a b c i hi =
+    let idx : 64 * (i / 64) + i % 64 ≡ i = omega in
+    rw (joined-bit size64 8 _ i omega omega idx,
+        carry-bit _ _ _ _ (lane-lt size64 _ _) (lane-lt size64 _ _) (lane-lt size64 _ _) omega,
+        lane-bit size64 a _ _ omega, lane-bit size64 b _ _ omega, lane-bit size64 c _ _ omega, idx)
+      omega
+
+abbrev project-from : File → ℕ → ℕ → File
+project-from x d i k = bit x i (d + k)
+
+abbrev FileAt : File → (ℕ → File) → Type 0
+FileAt z f = (i : ℕ) → i < 512 → (r : ℕ) → r < 23 → bit z i r ≡ f i r
+
+abbrev Bound : (ℕ → File) → List Op → File → ℕ → ℕ → File
+Bound f ops x d i = run ops (project-from x d i) (f i)
+
+abbrev step3 : (ℕ → File) → ℕ → ℕ → ℕ → ℕ → File
+step3 f a b c i = let q = f i a + f i b + f i c in write (write (f i) a (q % 2)) b (q / 2)
+
+faithful : (s : Registers) (f : ℕ → File) (a b c : ℕ)
+    → a < 23
+    → b < 23
+    → c < 23
+    → not (eqb a b) ≡ true
+    → not (eqb a c) ≡ true
+    → FileAt s.vector f
+    → FileAt (calc (A.adder a b c) s).vector (step3 f a b c)
+faithful s f a b c ha hb hc ab ac inv i hi r hr =
+    let z = s.vector in
+    let p = parity-value (z a) (z b) (z c) i hi in
+    let q = carry-value (z a) (z b) (z c) i hi in
+    let nz : eqb c 23 ≡ false = grind_qf in
+    let na : eqb a 23 ≡ false = grind_qf in
+    let nb : eqb b 23 ≡ false = grind_qf in
+    let bc : eqb c a ≡ false = grind_qf in
+    let ba : eqb b a ≡ false = grind_qf in
+    let tmp : eqb 23 a ≡ false = grind_qf in
+    let out : eqb r 23 ≡ false = grind_qf in
+    rw (ba, bc, tmp, nb, nz, na, out)
+      (grind_qf (p, q, inv i hi a ha, inv i hi b hb, inv i hi c hc, inv i hi r hr))
+
+adder-preserved : (s : Registers) (a b c : ℕ)
+    → 8 ≤ a
+    → a < 23
+    → 8 ≤ b
+    → b < 23
+    → let t = calc (A.adder a b c) s in Frame s t × Same s.vector t.vector
+adder-preserved s a b c la ha lb hb =
+    ((λ r hr. refl, (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)), λ r hr. grind_qf)
+
+plan-steps : (j : Job) (m : Memory) (b : Table j m) (d : ℕ)
+    → d + 15 ≤ b.end
+    → (ops : List Op) → live ops ≡ true
+    → (s : Registers) → Here b d s
+    → (f : ℕ → File) → FileAt s.vector f
+    → (t : Registers) × Path j (A.compile ops) s m t m
+      × Frame s t
+      × Same s.vector t.vector
+      × FileAt t.vector (Bound f ops b.x d)
+plan-steps j m b d fits [] ok s pos f inv = (s, λ rest k. k, reflex s, λ r hr. refl, inv)
+plan-steps j m b d fits (A.read i r ∷ ops) ok s pos f inv =
+    let h = fetch j m b d i r s pos grind_qf in
+    let t = h.0 in
+    let keep : Frame s t = (h.2, (rw h.3 grind_qf, rw h.3 grind_qf, rw h.3 grind_qf,
+      rw h.3 grind_qf, rw h.3 grind_qf, rw h.3 grind_qf)) in
+    let low : Same s.vector t.vector = λ a ha. rw h.3 grind_qf in
+    let g : ℕ → File = λ k. write (f k) r (project-from b.x d k i) in
+    let eq : FileAt t.vector g = λ k hk a ha. rw h.3 (grind_qf (inv k hk a ha)) in
+    let next = plan-steps j m b d fits ops grind_qf t (move b d s t pos h.2) g eq in
+    (next.0, chain j (A.fetch i r) (A.compile ops) s m t m next.0 m h.1 next.1,
+      link s t next.0 keep next.2, same-link s.vector t.vector next.0.vector low next.3, next.4)
+plan-steps j m b d fits (compress a p c ∷ ops) ok s pos f inv =
+    let t = calc (A.adder a p c) s in
+    let k = adder-preserved s a p c grind_qf grind_qf grind_qf grind_qf in
+    let step-ok = faithful s f a p c grind_qf grind_qf grind_qf grind_qf grind_qf inv in
+    let next = plan-steps j m b d fits ops grind_qf t pos (step3 f a p c) step-ok in
+    (next.0,
+      chain j (A.adder a p c) (A.compile ops) s m t m next.0 m
+        (pure-run j (A.adder a p c) s m (tt, (tt, (tt, tt)))) next.1,
+      link s t next.0 k.0 next.2, same-link s.vector t.vector next.0.vector k.1 next.3, next.4)
+
+abbrev pub Binary : File → File → ℕ → Type 0
+Binary z x d = (i : ℕ) → i < 512 → value (bit z i) ≡ tally x d 15 i
+
+sums : (x : File) (d i : ℕ) → count15 (project-from x d i) ≡ tally x d 15 i
+unfolding tally
+sums x d i = omega
+
+pub binary : (j : Job) (m : Memory) (b : Table j m) (s : Registers) (d : ℕ)
+    → Here b d s
+    → d + 15 ≤ b.end
+    → (t : Registers) × Path j (A.compile A.plan) s m t m
+      × Frame s t
+      × Same s.vector t.vector
+      × Binary t.vector b.x d
+binary j m b s d pos fits =
+    let f = bit s.vector in
+    let out = plan-steps j m b d fits A.plan refl s pos f λ i hi r hr. refl in
+    (out.0, out.1, out.2, out.3,
+      λ i hi.
+        let ok = out.4 i hi in
+        rw (ok 8 omega, ok 9 omega, ok 10 omega, ok 11 omega)
+          (exact (project-from b.x d i) (f i) ∙ sums b.x d i))

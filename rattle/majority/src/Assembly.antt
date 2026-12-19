@@ -1,0 +1,38 @@
+from Majority.Grid use Gate, both, either, input, mux, rows
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from RattleAssembly.Encoding use assemble
+from RattleAssembly.Notation use
+    Instruction, add, at, below, cmp, imm, indexed, jcc, label, mem, mov, rax, rcx, rdi, ret, rsi,
+    size8, vaddress, vand, vmov, vor, vreg, vstore, vzeroupper
+from RattleAssembly.WideNotation use vpternlogq, wide
+from std.Bool use true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option
+
+abbrev pub read_chunk : (dst i : ℕ) → List Instruction
+read_chunk dst i =
+    [ mov rcx (mem (at rdi (8 * i))), wide (vmov dst (vaddress (indexed rcx rax size8 0))) ]
+
+-- d[a] lives in zmm a. Swapping operands from (x, yes, no) to (no, yes, x)
+-- changes 0xCA to 0xD8 and lets the instruction consume the old destination.
+abbrev pub table : ℕ
+table = 0xd8
+
+abbrev pub emit : ℕ → List Gate → List Instruction
+emit _ [] = []
+emit last (input k ∷ gs) = read_chunk 31 (last - k) ++ emit last gs
+emit last (both a ∷ gs) = wide (vand size8 (a + 1) a (vreg 31)) ∷ emit last gs
+emit last (mux a ∷ gs) = vpternlogq (a + 1) a (vreg 31) table ∷ emit last gs
+emit last (either ∷ gs) = wide (vor size8 0 0 (vreg 31)) ∷ emit last gs
+
+-- SysV (word_t **xs, word_t *target). RAX counts bytes. The loop covers 8192 bits.
+abbrev pub kernel : (h : ℕ) → List Instruction
+kernel h =
+    [ mov rax (imm 0), label 0 ]
+    ++ read_chunk 0 (2 * h)
+    ++ emit (2 * h) (rows h (2 * h))
+    ++ [ wide (vstore (indexed rsi rax size8 0) h), add rax (imm 64), cmp rax (imm 1024),
+        jcc below 0, vzeroupper, ret ]
+
+abbrev pub kernels : List (Option (List ℕ))
+kernels = map (λ h. assemble true (kernel h)) [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 ]

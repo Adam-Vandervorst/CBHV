@@ -1,0 +1,144 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleAssembly.Machine use Memory, performs
+from RattleAssembly.Notation use indexed, r9, rcx, size32, size8, vstore
+from RattleAssembly.State use Registers, Size
+from RattleAssembly.WideNotation use wide
+use Threshold.Assembly as A
+from Threshold.Assembly use Code, mask1, mask2, mask4
+from Threshold.Contract use
+    Call, Correct, Mut, Outside, Prefix, Valid, X, answer, commit, dst, extend, job, n, threshold
+from Threshold.Flow use Go, Limit, calc, pure-run
+from Threshold.Lanes use File, compare-bit, compared, rep, select1, select2, select4, tri, tri-bit
+from Threshold.Model use Bytes, High, Masks, tab8
+from native.Bits use test_bit
+from native.Bool use ltb
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub plane : File → Call → ℕ → ℕ → Type 0
+plane z c off r = (i : ℕ) → i < 512 → test_bit (z r) i ≡ answer c off (8 * (i / 8) + r)
+
+abbrev pub Planes : File → Call → ℕ → Type 0
+Planes z c off = (r : ℕ) → r < 8 → plane z c off r
+
+one-plane : (z y : File) (c : Call) (off r : ℕ)
+    → r < 8
+    → Valid c size8
+    → Bytes z (X c off) 0 (n c)
+    → z 31 ≡ rep size8 (threshold c)
+    → y r ≡ compared size8 (z 31) (z r)
+    → plane y c off r
+one-plane z y c off r hr v inv high eq i hi = rw (eq, high,
+    compare-bit size8 (threshold c) (z r) i omega omega omega v.thresholdFits,
+    inv r hr (i / 8) omega)
+
+pub compare : (s : Registers) (c : Call) (off : ℕ)
+    → Valid c size8
+    → Bytes s.vector (X c off) 0 (n c)
+    → s.vector 31 ≡ rep size8 (threshold c)
+    → Planes (calc A.compare_bytes s).vector c off
+compare s c off v inv high =
+    let y = (calc A.compare_bytes s).vector in
+    tab8 (plane y c off) (one-plane s.vector y c off 0 omega v inv high refl)
+      (one-plane s.vector y c off 1 omega v inv high refl)
+      (one-plane s.vector y c off 2 omega v inv high refl)
+      (one-plane s.vector y c off 3 omega v inv high refl)
+      (one-plane s.vector y c off 4 omega v inv high refl)
+      (one-plane s.vector y c off 5 omega v inv high refl)
+      (one-plane s.vector y c off 6 omega v inv high refl)
+      (one-plane s.vector y c off 7 omega v inv high refl)
+
+abbrev pub joins : Code
+joins = [ A.join 0 1 26, A.join 2 3 26, A.join 4 5 26, A.join 6 7 26, A.join 0 2 27, A.join 4 6 27,
+    A.join 0 4 28 ]
+
+abbrev Blend : ℕ → ℕ → ℕ → ℕ
+Blend m a b = tri A.join_table a b (rep size32 m)
+
+abbrev part : (c : Call) (off r k v : ℕ) → Type 0
+part c off r k v = (i : ℕ) → i < 512 → test_bit v i ≡ answer c off (8 * (i / 8) + r + i % k)
+
+pick1 : (c : Call) (off r a b : ℕ)
+    → ((i : ℕ) → i < 512 → test_bit a i ≡ answer c off (8 * (i / 8) + r))
+    → ((i : ℕ) → i < 512 → test_bit b i ≡ answer c off (8 * (i / 8) + (r + 1)))
+    → part c off r 2 (Blend mask1 a b)
+pick1 c off r a b x y i hi =
+    let cases : (i % 2 < 1) ⊎ (1 ≤ i % 2) = omega in
+    rw (tri-bit a b mask1 i hi, select1 i, x i hi, y i hi)
+      (elim cases [
+        | inl lo ↦ let eq : ltb (i % 2) 1 ≡ true = grind_qf in rw eq (ap (answer c off) omega)
+        | inr up ↦ let eq : ltb (i % 2) 1 ≡ false = grind_qf in rw eq (ap (answer c off) omega)
+      ])
+
+pick2 : (c : Call) (off r a b : ℕ)
+    → part c off r 2 a
+    → part c off (r + 2) 2 b
+    → part c off r 4 (Blend mask2 a b)
+pick2 c off r a b x y i hi =
+    let cases : (i % 4 < 2) ⊎ (2 ≤ i % 4) = omega in
+    rw (tri-bit a b mask2 i hi, select2 i, x i hi, y i hi)
+      (elim cases [
+        | inl lo ↦ let eq : ltb (i % 4) 2 ≡ true = grind_qf in rw eq (ap (answer c off) omega)
+        | inr up ↦ let eq : ltb (i % 4) 2 ≡ false = grind_qf in rw eq (ap (answer c off) omega)
+      ])
+
+pick4 : (c : Call) (off r a b : ℕ)
+    → part c off r 4 a
+    → part c off (r + 4) 4 b
+    → part c off r 8 (Blend mask4 a b)
+pick4 c off r a b x y i hi =
+    let cases : (i % 8 < 4) ⊎ (4 ≤ i % 8) = omega in
+    rw (tri-bit a b mask4 i hi, select4 i, x i hi, y i hi)
+      (elim cases [
+        | inl lo ↦ let eq : ltb (i % 8) 4 ≡ true = grind_qf in rw eq (ap (answer c off) omega)
+        | inr up ↦ let eq : ltb (i % 8) 4 ≡ false = grind_qf in rw eq (ap (answer c off) omega)
+      ])
+
+abbrev pair : File → ℕ → ℕ
+pair z r = Blend mask1 (z r) (z (r + 1))
+
+abbrev quad : File → ℕ → ℕ
+quad z r = Blend mask2 (pair z r) (pair z (r + 2))
+
+abbrev result : File → ℕ
+result z = Blend mask4 (quad z 0) (quad z 4)
+
+packed-result : (c : Call) (off : ℕ) (z : File) → Planes z c off → Correct c off (result z)
+packed-result c off z h i hi =
+    let two : (r : ℕ) → r < 7 → part c off r 2 (pair z r) =
+      λ r hr. pick1 c off r _ _ (h r omega) (h (r + 1) omega) in
+    let four : (r : ℕ) → r < 5 → part c off r 4 (quad z r) =
+      λ r hr. pick2 c off r _ _ (two r omega) (two (r + 2) omega) in
+    pick4 c off 0 _ _ (four 0 omega) (four 4 omega) i hi ∙ ap (answer c off) omega
+
+join-result : (s : Registers) → Masks s.vector → (calc joins s).vector 0 ≡ result s.vector
+join-result s h = rw (sym h.0, sym h.1, sym h.2)
+
+pub finish : (c : Call) (w : Size) (code tail : Code) (v : Valid c w) (off : ℕ)
+    → off + 64 ≤ 1024
+    → (m : Memory) (s : Registers) → Prefix c off m
+    → Outside c w m
+    → s.general rcx ≡ dst c
+    → s.general r9 ≡ off
+    → Masks s.vector
+    → Planes s.vector c off
+    → ((t : Registers) (value : ℕ)
+        → t.general ≡ s.general
+        → High t.vector s.vector
+        → let after = commit c off value m in
+          Prefix c (off + 64) after → Outside c w after → Go (job c w code) tail t after)
+    → Go (job c w code) (A.finish ++ tail) s m
+finish c w code tail v off fits m s pref out dest index masks planes k =
+    let t = calc joins s in
+    let value = t.vector 0 in
+    let correct : Correct c off value =
+      rw (join-result s masks) (packed-result c off s.vector planes) in
+    let next = extend c w off value fits correct m pref out in
+    let addr : (s.general rcx + s.general r9 * 1 + 0) % Limit ≡ dst c + off = omega v.outputFits in
+    let rights : (i : ℕ) → i < 64 → Mut c w (dst c + off + i) = λ i hi. inl (omega, omega) in
+    pure-run (job c w code) joins s m (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt)))))))
+      (wide (vstore (indexed rcx r9 size8 0) 0) ∷ tail)
+      (performs t (commit c off value m) (rw addr rights, (refl, rw addr))
+        (k t value refl (refl, refl, refl, refl, refl, refl) next.0 next.1))

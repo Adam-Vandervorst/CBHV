@@ -1,0 +1,64 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleAssembly.Operands use invert
+from RattleAssembly.State use size64
+from RattleAssembly.Wide use by_table
+from Threshold.Assembly use carry, join_table, parity, swap_table
+from native.Bits use
+    bit_not_of_lt, test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or, zero-test_bit
+from std.Bool use Bool, cond, not
+from std.Path use ◌≡◌
+
+flip : (a i : ℕ) → a < 2 ^ 64 → i < 64 → test_bit (invert size64 a) i ≡ not (test_bit a i)
+flip a i ha hi = rw (← bit_not_of_lt 64 a ha, test_bit-bit_not) grind_qf
+
+pub swap : (a b x i : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → x < 2 ^ 64
+    → i < 64
+    → test_bit (by_table size64 swap_table 8 a b x) i
+      ≡ cond (test_bit x i) (test_bit b i) (test_bit a i)
+swap a b x i ha hb hx hi =
+    simp (test_bit-bit_and, test_bit-bit_or, zero-test_bit, flip a i ha hi, flip b i hb hi,
+        flip x i hx hi)
+      grind_qf
+
+pub join : (a b x i : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → x < 2 ^ 64
+    → i < 64
+    → test_bit (by_table size64 join_table 8 a b x) i
+      ≡ cond (test_bit x i) (test_bit a i) (test_bit b i)
+join a b x i ha hb hx hi =
+    simp (test_bit-bit_and, test_bit-bit_or, zero-test_bit, flip a i ha hi, flip b i hb hi,
+        flip x i hx hi)
+      grind_qf
+
+abbrev pub val : Bool → ℕ
+val b = cond b 1 0
+
+abbrev pub total : (a b x i : ℕ) → ℕ
+total a b x i = val (test_bit a i) + val (test_bit b i) + val (test_bit x i)
+
+pub sum-bit : (a b x i : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → x < 2 ^ 64
+    → i < 64
+    → val (test_bit (by_table size64 parity 8 a b x) i) ≡ total a b x i % 2
+sum-bit a b x i ha hb hx hi =
+    simp (test_bit-bit_and, test_bit-bit_or, zero-test_bit, flip a i ha hi, flip b i hb hi,
+        flip x i hx hi)
+      grind_qf
+
+pub carry-bit : (a b x i : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → x < 2 ^ 64
+    → i < 64
+    → val (test_bit (by_table size64 carry 8 a b x) i) ≡ total a b x i / 2
+carry-bit a b x i ha hb hx hi =
+    simp (test_bit-bit_and, test_bit-bit_or, zero-test_bit, flip a i ha hi, flip b i hb hi,
+        flip x i hx hi)
+      grind_qf

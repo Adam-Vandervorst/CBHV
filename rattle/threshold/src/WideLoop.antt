@@ -1,0 +1,156 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssembly.Machine use Memory, after_label, branches, performs, returns
+from RattleAssembly.Notation use
+    above, add, below, below_or_equal, cmov, cmp, imm, indexed, jcc, jmp, label, mov, r10, r11, r8,
+    r9, rax, rcx, rdi, rdx, reg, ret, rsi, size8, sub, vstore, vzeroupper
+from RattleAssembly.Proofs.Lanes use joined-cong
+from RattleAssembly.State use Registers
+from RattleAssembly.WideNotation use vpbroadcast_general, wide
+use Threshold.Assembly as A
+from Threshold.Assembly use Code, mask16, mask8
+from Threshold.Bank use Filled, address, peek, rights, stride, total, width
+from Threshold.Contract use
+    Call, Outside, Prefix, Saved, Target, Valid, commit, dst, job, n, pool, scratch
+from Threshold.Expand use Tags, cursor, tags
+from Threshold.Finish use finish
+from Threshold.Flow use Go, Limit, calc, pure-run, step
+from Threshold.Loop use Links, four
+from Threshold.Reduce use reduce-all
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Suffixes of both big kernels, starting at their respective jump targets.
+abbrev pub final-inc : Bool → Code
+final-inc l = [ add r8 (imm (stride l)), add r9 (imm 64), cmp r9 (imm 1024) ]
+
+abbrev pub eleven : Bool → Code
+eleven l = A.each 8 (A.reduce l) ++ (A.finish ++ (final-inc l ++ [ jcc below 11, vzeroupper, ret ]))
+
+abbrev pub ten : Bool → Code
+ten l = [ mov r9 (imm 0), label 11 ] ++ eleven l
+
+abbrev pub rewind : Bool → Code
+rewind l = [ sub r8 (imm (total l)), add rdi (imm 2040), cmp rsi (imm 255) ]
+
+abbrev pub end-block : Bool → Code
+end-block l = rewind l ++ [ jcc below_or_equal 10, sub rsi (imm 255), jmp 2, label 10 ] ++ ten l
+
+abbrev pub after-row : Bool → Code
+after-row l = final-inc l ++ (jcc below 3 ∷ end-block l)
+
+abbrev pub tail : Bool → Code
+tail l = A.each 8 (A.expand l) ++ after-row l
+
+abbrev pub setup : Code
+setup = [ mov r10 (reg rdi), mov r11 (reg rsi), cmp r11 (reg rdx), cmov above r11 (reg rdx) ]
+
+abbrev pub three : Bool → Code → Code
+three l full = setup ++ A.clear 0 8 ++ (label 4 ∷ four full (tail l))
+
+abbrev pub two : Bool → Code → Code
+two l full = [ mov r9 (imm 0), mov rdx (imm 255), label 3 ] ++ three l full
+
+abbrev pub one : Bool → Code → Code
+one l full =
+    [ wide (vstore (indexed r8 rax size8 0) 0), add rax (imm 64), cmp rax (imm (total l)),
+      jcc below 1, label 2 ]
+    ++ two l full
+
+abbrev pub init : Bool → Code
+init l =
+    A.masks
+    ++ A.mask 29 mask8
+    ++ A.mask 30 mask16
+    ++ [ vpbroadcast_general (width l) 31 rdx, mov rax (imm 0) ]
+    ++ A.clear 0 1
+
+pub record Targets (l : Bool) (code full : Code) : Type 0 where
+  pub shape : code ≡ init l ++ (label 1 ∷ one l full)
+  pub first : after_label 1 code ≡ one l full
+  pub blocks : after_label 2 code ≡ two l full
+  pub chunks : after_label 3 code ≡ three l full
+  pub inside : Links code full (tail l)
+  pub done : after_label 10 code ≡ ten l
+  pub output : after_label 11 code ≡ eleven l
+
+pub start : (c : Call) (l : Bool) → cursor c l 0 ≡ scratch c
+start c false = omega
+start c true = omega
+
+pub top : (c : Call) (l : Bool) → cursor c l 16 ≡ scratch c + total l
+top c false = omega
+top c true = omega
+
+pub extent : (l : Bool) → total l ≡ pool (width l)
+extent true = refl
+extent false = refl
+
+pub successor : (c : Call) (l : Bool) (q : ℕ) → cursor c l (q + 1) ≡ cursor c l q + stride l
+successor c false q = omega
+successor c true q = omega
+
+pub limit : (c : Call) (l : Bool) (v : Valid c (width l)) (q : ℕ) → q < 16 → cursor c l q < Limit
+limit c false v q hq = omega (v.poolFits omega)
+limit c true v q hq = omega (v.poolFits omega)
+
+keep-filled : (c : Call) (l : Bool) (v : Valid c (width l)) (off value : ℕ)
+    → off + 64 ≤ 1024
+    → (m : Memory) → Filled c l m (n c)
+    → Filled c l (commit c off value m) (n c)
+keep-filled c l v off value bound m h i hi =
+    let eq : peek c (commit c off value m) i ≡ peek c m i = joined-cong size8 64 _ _ λ k hk.
+      let a = address c i + k in
+      let away : Target c a → ⊥ = λ here. v.separate a here (rights c l i hi k hk) in
+      let skip : (leb (dst c + off) a && ltb a (dst c + off + 64)) ≡ false =
+        grind_qf only (bound, away) in
+      rw skip in
+    rw eq (h i hi)
+
+pub output-loop : (fuel : ℕ) (c : Call) (l : Bool) (code : Code) (v : Valid c (width l))
+    → after_label 11 code ≡ eleven l
+    → (q : ℕ) → q + fuel ≡ 16
+    → q < 16
+    → (s : Registers) (m : Memory) → Saved c s
+    → s.general rcx ≡ dst c
+    → s.general r8 ≡ cursor c l q
+    → s.general r9 ≡ 64 * q
+    → Tags c l s.vector
+    → Filled c l m (n c)
+    → Outside c (width l) m
+    → Prefix c (64 * q) m
+    → Go (job c (width l) code) (eleven l) s m
+output-loop zero c l code v target q eq hq s m save dest loc off masks h out pref = absurd omega
+output-loop (suc f) c l code v target q eq hq s m save dest loc off masks h out pref =
+    let j = job c (width l) code in
+    let rest = final-inc l ++ [ jcc below 11, vzeroupper, ret ] in
+    reduce-all 8 c l code v q s m (A.finish ++ rest) hq omega loc masks h λ t g high planes.
+      finish c (width l) code rest v (64 * q) omega m t pref out (rw g dest) (rw g off) high.0
+        planes
+        λ u value reg kept pre post.
+          let mem = commit c (64 * q) value m in
+          let a = calc (final-inc l) u in
+          let gen = reg ∙ g in
+          let saved : Saved c a = λ r hr. grind_qf (save r hr, gen) in
+          let off0 : u.general r9 ≡ 64 * q = rw gen off in
+          let cases : (q + 1 < 16) ⊎ (q + 1 ≡ 16) = omega in
+          pure-run j (final-inc l) u mem (tt, (tt, (tt, tt))) [ jcc below 11, vzeroupper, ret ]
+            (elim cases [
+              | inl more ↦
+                  let addr : a.general r8 ≡ cursor c l (q + 1) =
+                    omega (successor c l q, limit c l v (q + 1) more, ap (λ g. g r8) gen) in
+                  let next : 64 * (q + 1) ≡ 64 * q + 64 = omega in
+                  branches true (ap some grind_qf) (
+                    rw target (
+                      output-loop f c l code v target (q + 1) omega more a mem saved (rw gen dest)
+                        addr omega (tags c l t.vector u.vector high kept)
+                        (keep-filled c l v (64 * q) value omega m h) post (rw next pre)))
+              | inr last ↦
+                  let end : 64 * q + 64 ≡ 1024 = omega in
+                  branches false (ap some grind_qf) (
+                    performs (step vzeroupper a) mem (refl, refl)
+                      (returns (saved, post, rw end at pre)))
+            ])

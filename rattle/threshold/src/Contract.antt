@@ -1,0 +1,190 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Machine use Memory, Rights, Runs, read, written
+from RattleAssembly.Notation use r8, rcx, rdi, rdx, rsi, size8
+from RattleAssembly.Proofs.Lanes use joined-cong, lane-joined
+from RattleAssembly.State use Register, Registers, Size, bits, bytes, lane, number
+from Threshold.Assembly use Code
+from Threshold.Control use Bits, flat, input-bit, ones
+from Threshold.Flow use Job, Limit, Table
+from Threshold.Lanes use File, lane-bit
+from Threshold.Model use tally
+from native.Bits use test_bit, test_bit-mod-two-pow
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- The SysV arguments and memory on entry determine the entire specification.
+pub record Call : Type 0 where
+  pub entry : Registers
+  pub initial : Memory
+
+abbrev pub base : Call → ℕ
+base c = c.entry.general rdi
+
+abbrev pub n : Call → ℕ
+n c = c.entry.general rsi
+
+abbrev pub threshold : Call → ℕ
+threshold c = c.entry.general rdx
+
+abbrev pub dst : Call → ℕ
+dst c = c.entry.general rcx
+
+abbrev pub scratch : Call → ℕ
+scratch c = c.entry.general r8
+
+abbrev pub pool : Size → ℕ
+pool w = cond (eqb (bytes w) 1) 0 (8192 * bytes w)
+
+abbrev pub ptr : Call → ℕ → ℕ
+ptr c k = read (base c + 8 * k) 8 c.initial
+
+abbrev pub Source : Call → ℕ → Type 0
+Source c a =
+    (k : ℕ) × k < n c
+    × (((base c + 8 * k ≤ a) × (a < base c + 8 * k + 8)) ⊎ ((ptr c k ≤ a) × (a < ptr c k + 1024)))
+
+abbrev pub Target : Call → ℕ → Type 0
+Target c a = (dst c ≤ a) × (a < dst c + 1024)
+
+abbrev pub Work : Call → Size → ℕ → Type 0
+Work c w a = (scratch c ≤ a) × (a < scratch c + pool w)
+
+abbrev pub Mut : Call → Size → ℕ → Type 0
+Mut c w a = Target c a ⊎ Work c w a
+
+abbrev pub permits : Call → Size → Rights
+permits c w = record { Reads = λ a. Source c a ⊎ Work c w a; Writes = Mut c w }
+
+pub record Valid (c : Call) (w : Size) : Type 0 where
+  pub countFits : n c < 2 ^ bits w
+  pub thresholdFits : threshold c < 2 ^ bits w
+  pub baseFits : base c < Limit
+  pub tableFits : base c + 8 * n c ≤ Limit
+  pub outputFits : dst c + 1024 ≤ Limit
+  pub inputFits : (k : ℕ) → k < n c → ptr c k + 1024 ≤ Limit
+  pub poolFits : 0 < pool w → scratch c + pool w ≤ Limit
+  pub apart : (a : ℕ) → Source c a → Mut c w a → ⊥
+  pub separate : (a : ℕ) → Target c a → Work c w a → ⊥
+
+abbrev pub Outside : Call → Size → Memory → Type 0
+Outside c w m = (a : ℕ) → (Mut c w a → ⊥) → m a ≡ c.initial a
+
+abbrev pub Saved : Call → Registers → Type 0
+Saved c s =
+    (r : Register)
+    → ((3 ≤ number r) × (number r ≤ 5)) ⊎ (12 ≤ number r)
+    → s.general r ≡ c.entry.general r
+
+abbrev pub Prefix : Call → ℕ → Memory → Type 0
+Prefix c off m =
+    (a b : ℕ)
+    → a < off
+    → b < 8
+    → test_bit (m (dst c + a)) b ≡ ltb (threshold c) (ones (input-bit c.initial (base c) a b) (n c))
+
+abbrev pub Post : Call → Size → Registers → Memory → Type 0
+Post c w s m = Saved c s × Outside c w m × Prefix c 1024 m
+
+abbrev pub job : Call → Size → Code → Job
+job c w code = record { code = code; rights = permits c w; Post = Post c w }
+
+abbrev pub Solves : Size → Code → Type 0
+Solves w code = (c : Call) → Valid c w → Runs code (permits c w) (Post c w) code c.entry c.initial
+
+abbrev pub X : Call → ℕ → File
+X c off k = read (ptr c k + off) 64 c.initial
+
+abbrev pub table : (c : Call) (w : Size) (code : Code)
+    → Valid c w
+    → (off : ℕ) → off + 64 ≤ 1024
+    → (m : Memory) → Outside c w m
+    → Table (job c w code) m
+table c w code v off fits m inv = record {
+  base = base c;
+  off = off;
+  end = n c;
+  x = X c off;
+  fits = v.tableFits;
+  entry = λ k hk.
+      let a = base c + 8 * k in
+      let r : (i : ℕ) → i < 8 → Source c (a + i) = λ i hi. (k, hk, inl (omega, omega)) in
+      let p : read a 8 m ≡ ptr c k = joined-cong size8 8 _ _ λ i hi. inv _ (v.apart _ (r i hi)) in
+      let q : (i : ℕ) → i < 64 → Source c (ptr c k + off + i) =
+        λ i hi. (k, hk, inr (omega, omega)) in
+      (λ i hi. inl (r i hi), omega (v.inputFits k hk, p), λ i hi. rw p (inl (q i hi)),
+        rw p (joined-cong size8 64 _ _ λ i hi. inv _ (v.apart _ (q i hi))));
+}
+
+abbrev pub answer : Call → ℕ → ℕ → Bool
+answer c off i = ltb (threshold c) (tally (X c off) 0 (n c) i)
+
+abbrev pub Correct : Call → ℕ → ℕ → Type 0
+Correct c off v = (i : ℕ) → i < 512 → test_bit v i ≡ answer c off i
+
+same : (x y : Bits) (k : ℕ) → ((j : ℕ) → x j ≡ y j) → ones x k ≡ ones y k
+same x y zero h = refl
+same x y (suc k) h = rw (same x y k h, h k)
+
+output : (c : Call) (off v : ℕ)
+    → Correct c off v
+    → (a b : ℕ) → off ≤ a
+    → a < off + 64
+    → b < 8
+    → test_bit (lane size8 (a - off) v) b
+      ≡ ltb (threshold c) (ones (input-bit c.initial (base c) a b) (n c))
+unfolding tally
+output c off v correct a b lo hi hb =
+    let i = 8 * (a - off) + b in
+    let x : Bits = λ k. test_bit (X c off k) i in
+    let y = input-bit c.initial (base c) a b in
+    let eq : (k : ℕ) → x k ≡ y k = λ k.
+      let p = ptr c k in
+      let idx : p + off + (a - off) ≡ p + a = omega in
+      let keep : ltb b 8 ≡ true = grind_qf in
+      sym (lane-bit size8 (read (p + off) 64 c.initial) (a - off) b hb)
+      ∙ rw (lane-joined size8 (a - off) 64 _ omega, test_bit-mod-two-pow, keep, idx) in
+    lane-bit size8 v (a - off) b hb ∙ correct i omega ∙ rw (flat x (n c), same x y (n c) eq)
+
+abbrev pub commit : Call → ℕ → ℕ → Memory → Memory
+commit c off v m = written (dst c + off) 64 v m
+
+pub extend : (c : Call) (w : Size) (off v : ℕ)
+    → off + 64 ≤ 1024
+    → Correct c off v
+    → (m : Memory) → Prefix c off m
+    → Outside c w m
+    → Prefix c (off + 64) (commit c off v m) × Outside c w (commit c off v m)
+extend c w off v fits correct m pref out = (next, frame)
+  where
+    next : Prefix c (off + 64) (commit c off v m)
+    next a b hi hb =
+        let cases : (a < off) ⊎ (off ≤ a) = omega in
+        elim cases [
+          | inl prior ↦
+              let early : leb (dst c + off) (dst c + a) ≡ false = grind_qf in
+              rw early (pref a b prior hb)
+          | inr later ↦
+              let inside : (leb (dst c + off) (dst c + a) && ltb (dst c + a) (dst c + off + 64))
+                  ≡ true =
+                grind_qf in
+              let dist : dst c + a - (dst c + off) ≡ a - off = omega in
+              rw (inside, dist) (output c off v correct a b later hi hb)
+        ]
+
+    frame : Outside c w (commit c off v m)
+    frame a other =
+        let disjoint : Target c a → ⊥ = λ here. other (inl here) in
+        let beyond : (leb (dst c + off) a && ltb a (dst c + off + 64)) ≡ false =
+          grind_qf only (fits, disjoint) in
+        rw beyond (out a other)
+
+-- Any of the six postconditions specializes to strict majority, even for ties.
+pub majority : (c : Call) (w : Size) (s : Registers) (m : Memory)
+    → Post c w s m
+    → threshold c ≡ n c / 2
+    → (a b : ℕ) → a < 1024
+    → b < 8
+    → test_bit (m (dst c + a)) b ≡ ltb (n c) (2 * ones (input-bit c.initial (base c) a b) (n c))
+majority c w s m h eq a b ha hb = rw (h.2 a b ha hb, eq) grind_qf

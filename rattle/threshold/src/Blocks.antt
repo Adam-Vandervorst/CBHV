@@ -1,0 +1,177 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Machine use Memory, branches, jumps, passes, performs
+from RattleAssembly.Notation use
+    below, below_or_equal, imm, jcc, jmp, label, mov, r11, r8, r9, rcx, rdi, rdx, rsi, sub
+from RattleAssembly.State use Registers, bits
+use Threshold.Assembly as A
+from Threshold.Assembly use Code
+from Threshold.Bank use Filled, Progress, begin, complete, first, width
+from Threshold.Contract use Call, Outside, Saved, Valid, base, dst, job, n, scratch, table
+from Threshold.Expand use Tags, cursor, expand-all, tags
+from Threshold.Flow use Go, Here, Limit, calc, held, pure-run, step
+from Threshold.Groups use Full
+from Threshold.Loop use count, four
+from Threshold.WideLoop use
+    Targets, after-row, end-block, final-inc, limit, output-loop, rewind, setup, start, successor,
+    tail, ten, three, two
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The block size is a runtime minimum. This instruction sequence is also
+-- taken on the final partial block (including a possible empty input).
+small : (l : Bool) → 2 ^ bits (width l) ≤ Limit
+small true = omega
+small false = omega
+
+abbrev batch : ℕ → ℕ
+batch left = cond (ltb 255 left) 255 left
+
+size-ok : (left : ℕ) → batch left ≤ 255
+size-ok left = grind_qf
+
+size-le : (left : ℕ) → batch left ≤ left
+size-le left = grind_qf
+
+abbrev pub State : Call → Bool → ℕ → ℕ → Registers → Type 0
+State c l d left s =
+    Saved c s
+    × (s.general rcx ≡ dst c)
+    × Tags c l s.vector
+    × (s.general rdi ≡ (base c + 8 * d) % Limit)
+    × (s.general rsi ≡ left)
+
+keep : (c : Call) (l : Bool) (d left : ℕ) (s t : Registers)
+    → State c l d left s
+    → held s t
+    → State c l d left t
+keep c l d left s t h f = (λ r hr. f.0 r omega omega ∙ h.0 r hr, f.0 rcx omega omega ∙ h.1,
+    tags c l s.vector t.vector h.2 f.1, f.0 rdi omega omega ∙ h.3, f.0 rsi omega omega ∙ h.4)
+
+abbrev End : Call → Bool → Code → ℕ → ℕ → Type 0
+End c l code d left =
+    (t : Registers) (m : Memory)
+    → State c l d left t
+    → t.general r8 ≡ cursor c l 16 % Limit
+    → Outside c (width l) m
+    → Filled c l m (d + batch left)
+    → Go (job c (width l) code) (end-block l) t m
+
+chunks : (fuel : ℕ) (c : Call) (l : Bool) (code full : Code) (v : Valid c (width l))
+    → Targets l code full
+    → Full full
+    → (d left q : ℕ) → d + left ≡ n c
+    → q + fuel ≡ 16
+    → q < 16
+    → (s : Registers) (m : Memory) → State c l d left s
+    → s.general r8 ≡ cursor c l q
+    → s.general r9 ≡ 64 * q
+    → s.general rdx ≡ 255
+    → Outside c (width l) m
+    → Progress c l m d (batch left) (first l q)
+    → End c l code d left
+    → Go (job c (width l) code) (three l full) s m
+chunks zero c l code full v labels pack d left q total0 eq hq s m inv loc off cap out h cont =
+    absurd omega
+chunks (suc f) c l code full v labels pack d left q total0 eq hq s m inv loc off cap out h cont =
+    let j = job c (width l) code in
+    let k = batch left in
+    let bound : d + k ≤ n c = omega (size-le left) in
+    let a = calc setup s in
+    let b = table c (width l) code v (64 * q) omega m out in
+    let pos : Here b d a = (omega inv.3, off) in
+    let rem : a.general r11 ≡ k = grind_qf (inv.4, v.countFits, small l) in
+    pure-run j setup s m (tt, (tt, (tt, (tt, tt)))) (A.clear 0 8 ++ (label 4 ∷ four full (tail l)))
+      (count j full (tail l) m b a d k (size-ok left) bound labels.inside pack pos rem inv.2.0
+        λ t fr totals.
+          let saved : held s t = (λ r hr skip. fr.0 r hr skip ∙ grind_qf, fr.1) in
+          let u = keep c l d left s t inv saved in
+          let cur = saved.0 r8 omega omega ∙ loc in
+          expand-all c l code v q d k t m (after-row l) hq bound cur u.2 totals out h
+            λ y mem reg high post more.
+              let z = calc (final-inc l) y in
+              let next : State c l d left z =
+                (λ r hr. grind_qf (u.0 r hr, reg), rw reg u.1, high, rw reg u.3, rw reg u.4) in
+              let pos8 : y.general r8 ≡ cursor c l q = rw reg cur in
+              let pos9 : y.general r9 ≡ 64 * q = rw reg (saved.0 r9 omega omega ∙ off) in
+              let addr : z.general r8 ≡ cursor c l (q + 1) % Limit = omega (successor c l q) in
+              let cases : (q + 1 < 16) ⊎ (q + 1 ≡ 16) = omega in
+              pure-run j (final-inc l) y mem (tt, (tt, (tt, tt))) (jcc below 3 ∷ end-block l)
+                (elim cases [
+                  | inl again ↦ branches true (ap some grind_qf) (
+                      rw labels.chunks (
+                        chunks f c l code full v labels pack d left (q + 1) total0 omega again z mem
+                          next (addr ∙ mod-eq_of_lt (limit c l v (q + 1) again)) omega
+                          (rw reg (saved.0 rdx omega omega ∙ cap)) post more cont))
+                  | inr last ↦ branches false (ap some grind_qf) (
+                      cont z mem next (rw last at addr) post
+                        (complete c l mem d k (rw last at more)))
+                ]))
+
+first-zero : (l : Bool) → first l 0 ≡ 0
+first-zero true = refl
+first-zero false = refl
+
+back : (c : Call) (l : Bool)
+    → Valid c (width l)
+    → (s : Registers) → s.general r8 ≡ cursor c l 16 % Limit
+    → (calc (rewind l) s).general r8 ≡ scratch c
+back c true v s pos = omega (v.poolFits omega)
+back c false v s pos = omega (v.poolFits omega)
+
+pub blocks : (fuel : ℕ) (c : Call) (l : Bool) (code full : Code) (v : Valid c (width l))
+    → Targets l code full
+    → Full full
+    → (d left : ℕ) → d + left ≡ n c
+    → left < fuel
+    → (s : Registers) (m : Memory) → State c l d left s
+    → s.general r8 ≡ scratch c
+    → Outside c (width l) m
+    → Filled c l m d
+    → Go (job c (width l) code) (two l full) s m
+blocks zero c l code full v labels pack d left total0 bound s m inv loc out h = absurd omega
+blocks (suc f) c l code full v labels pack d left total0 bound s m inv loc out h =
+    let j = job c (width l) code in
+    let p = [ mov r9 (imm 0), mov rdx (imm 255) ] in
+    let a = calc p s in
+    let saved : State c l d left a = (λ r hr. grind_qf (inv.0 r hr), inv.1, inv.2, inv.3, inv.4) in
+    pure-run j p s m (tt, (tt, tt)) (label 3 ∷ three l full)
+      (passes (
+        chunks 16 c l code full v labels pack d left 0 total0 refl omega a m saved
+          (rw (start c l) loc) refl refl out (rw (first-zero l) (begin c l m d (batch left) h))
+          λ t mem kept end post filled.
+            let u = calc (rewind l) t in
+            let addr = back c l v t end in
+            let save : Saved c u = λ r hr. grind_qf (kept.0 r hr) in
+            let rem = kept.4 in
+            let cases : (left ≤ 255) ⊎ (255 < left) = omega in
+            pure-run j (rewind l) t mem (tt, (tt, (tt, tt)))
+              ([ jcc below_or_equal 10, sub rsi (imm 255), jmp 2, label 10 ] ++ ten l)
+              (elim cases [
+                | inl last ↦
+                    let eq : d + batch left ≡ n c = grind_qf in
+                    let z = step (mov r9 (imm 0)) u in
+                    let final : Saved c z = λ r hr. grind_qf (save r hr) in
+                    branches true (ap some grind_qf) (
+                      rw labels.done (
+                        performs z mem (refl, refl)
+                          (passes (
+                            output-loop 16 c l code v labels.output 0 refl omega z mem final kept.1
+                              (rw (start c l) addr) refl kept.2 (rw eq at filled) post
+                              λ i b hi hb. absurd omega))))
+                | inr more ↦
+                    let eq : batch left ≡ 255 = grind_qf in
+                    let z = step (sub rsi (imm 255)) u in
+                    let next : State c l (d + 255) (left - 255) z = (λ r hr. grind_qf (save r hr),
+                      kept.1, kept.2, omega kept.3, omega (v.countFits, small l)) in
+                    branches false (ap some grind_qf) (
+                      performs z mem (refl, refl)
+                        (jumps (
+                          rw labels.blocks (
+                            blocks f c l code full v labels pack (d + 255) (left - 255) omega omega
+                              z mem next addr post (rw eq at filled)))))
+              ])))

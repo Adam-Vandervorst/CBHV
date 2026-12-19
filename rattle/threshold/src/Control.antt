@@ -1,0 +1,135 @@
+-- A scalar model of the block sizes and the dispatch guard. The machine
+-- proofs use span and input-bit directly, independently of this model.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Machine use Memory, read
+from native.Bits use test_bit
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false
+from std.Path use refl, ◌≡◌
+
+abbrev pub Bits : Type 0
+Bits = ℕ → Bool
+
+abbrev pub ones : Bits → ℕ → ℕ
+ones x zero = 0
+ones x (suc n) = ones x n + cond (x n) 1 0
+
+pub bound : (x : Bits) (n : ℕ) → ones x n ≤ n
+bound x zero = omega
+bound x (suc n) = grind_qf (bound x n)
+
+-- Sum of the next k votes starting at table entry d.
+abbrev pub span : Bits → ℕ → ℕ → ℕ
+span x d zero = 0
+span x d (suc k) = span x d k + cond (x (d + k)) 1 0
+
+pub span-bound : (x : Bits) (d k : ℕ) → span x d k ≤ k
+span-bound x d zero = omega
+span-bound x d (suc k) = grind_qf (span-bound x d k)
+
+pub split : (x : Bits) (d a b : ℕ) → span x d (a + b) ≡ span x d a + span x (d + a) b
+split x d a zero = let eq : a + 0 ≡ a = omega in rw eq omega
+split x d a (suc b) =
+    let eq : a + suc b ≡ suc (a + b) = omega in
+    let idx : d + (a + b) ≡ d + a + b = omega in rw (eq, split x d a b, idx) omega
+
+pub flat : (x : Bits) (n : ℕ) → span x 0 n ≡ ones x n
+flat x zero = refl
+flat x (suc n) = let idx : 0 + n ≡ n = omega in rw (idx, flat x n)
+
+-- The scalar recurrence adds counts modulo the chosen counter width.
+-- R10 advances by k pointers. R11 drops by k. A tail consumes the remainder.
+unfoldable pub inner : (fuel : ℕ) → Bits → (d left acc : ℕ) → ℕ
+inner zero _ _ _ acc = acc
+inner (suc fuel) x d left acc =
+    cond (ltb left 15) ((acc + span x d left) % 256)
+      (inner fuel x (d + 15) (left - 15) ((acc + span x d 15) % 256))
+
+pub byte-exact : (f : ℕ) (x : Bits) (d left acc : ℕ)
+    → left ≤ f
+    → acc + left < 256
+    → inner f x d left acc ≡ acc + span x d left
+unfolding inner
+byte-exact zero x d left acc fuel fits = let eq : left ≡ 0 = omega in rw eq omega
+byte-exact (suc f) x d left acc fuel fits =
+    let small : left < 15 → (acc + span x d left) % 256 ≡ acc + span x d left =
+      λ _. mod-eq_of_lt (omega (span-bound x d left)) in
+    let big : 15 ≤ left
+        → inner f x (d + 15) (left - 15) ((acc + span x d 15) % 256) ≡ acc + span x d left =
+      λ has.
+        let eq : 15 + (left - 15) ≡ left = omega in
+        let cut = rw eq at (split x d 15 (left - 15)) in
+        let nowrap : (acc + span x d 15) % 256 ≡ acc + span x d 15 =
+          mod-eq_of_lt (omega (span-bound x d 15)) in
+        rw (nowrap,
+            byte-exact f x (d + 15) (left - 15) (acc + span x d 15) omega
+              (omega (span-bound x d 15)))
+          (omega cut) in
+    grind_qf only (small, big)
+
+-- The scratch entry for this bit at the head of the 255-input block loop.
+unfoldable pub outer : (f modulus : ℕ) → Bits → (d left acc : ℕ) → ℕ
+outer zero _ _ _ _ acc = acc
+outer (suc f) m x d left acc =
+    cond (ltb 255 left) (outer f m x (d + 255) (left - 255) ((acc + inner 255 x d 255 0) % m))
+      ((acc + inner 255 x d left 0) % m)
+
+pub wide-exact : (f m : ℕ) (x : Bits) (d left acc : ℕ)
+    → left ≤ f
+    → acc + left < m
+    → outer f m x d left acc ≡ acc + span x d left
+unfolding outer
+wide-exact zero m x d left acc fuel fits = let eq : left ≡ 0 = omega in rw eq omega
+wide-exact (suc f) m x d left acc fuel fits =
+    let small : left ≤ 255 → (acc + inner 255 x d left 0) % m ≡ acc + span x d left = λ has.
+      let eq : 0 + span x d left ≡ span x d left = omega in
+      rw (byte-exact 255 x d left 0 has omega, eq) (mod-eq_of_lt (omega (span-bound x d left))) in
+    let big : 255 < left
+        → outer f m x (d + 255) (left - 255) ((acc + inner 255 x d 255 0) % m)
+          ≡ acc + span x d left =
+      λ has.
+        let eq : 255 + (left - 255) ≡ left = omega in
+        let cut = rw eq at (split x d 255 (left - 255)) in
+        let b : inner 255 x d 255 0 ≡ span x d 255 =
+          rw (byte-exact 255 x d 255 0 omega omega) omega in
+        let nowrap : (acc + span x d 255) % m ≡ acc + span x d 255 =
+          mod-eq_of_lt (omega (span-bound x d 255)) in
+        rw (b, nowrap,
+            wide-exact f m x (d + 255) (left - 255) (acc + span x d 255) omega
+              (omega (span-bound x d 255)))
+          (omega cut) in
+    grind_qf only (small, big)
+
+abbrev pub dispatch : Bits → (n t : ℕ) → Bool
+dispatch x n t =
+    cond (ltb t n)
+      (cond (ltb n 256) (ltb (t % 256) (inner 255 x 0 n 0)) (
+        cond (ltb n 65536) (ltb (t % 65536) (outer n 65536 x 0 n 0))
+          (ltb (t % 4294967296) (outer n 4294967296 x 0 n 0))))
+      false
+
+pub threshold : (x : Bits) (n t : ℕ) → n < 2 ^ 32 → dispatch x n t ≡ ltb t (ones x n)
+threshold x n t fits =
+    let small : n < 256 → inner 255 x 0 n 0 ≡ ones x n =
+      λ h. rw (byte-exact 255 x 0 n 0 omega omega, flat) omega in
+    let big : (m : ℕ) → n < m → outer n m x 0 n 0 ≡ ones x n =
+      λ m h. rw (wide-exact n m x 0 n 0 omega omega, flat) omega in
+    grind_qf only (small, big 65536, big 4294967296 fits, bound x n, fits)
+
+abbrev pub input-bit : Memory → (base byte bit : ℕ) → Bits
+input-bit mem base byte bit k = test_bit (mem (read (base + 8 * k) 8 mem + byte)) bit
+
+-- For each output bit, the scalar semantics answers exactly the
+-- comparison on that bit of each vector in the original pointer table.
+pub flat-threshold : (mem : Memory) (base byte bit n t : ℕ)
+    → n < 2 ^ 32
+    → dispatch (input-bit mem base byte bit) n t ≡ ltb t (ones (input-bit mem base byte bit) n)
+flat-threshold mem base byte bit n t fits = threshold (input-bit mem base byte bit) n t fits
+
+pub flat-majority : (mem : Memory) (base byte bit n : ℕ)
+    → n < 2 ^ 32
+    → dispatch (input-bit mem base byte bit) n (n / 2)
+      ≡ ltb n (2 * ones (input-bit mem base byte bit) n)
+flat-majority mem base byte bit n fits =
+    rw (flat-threshold mem base byte bit n (n / 2) fits) grind_qf

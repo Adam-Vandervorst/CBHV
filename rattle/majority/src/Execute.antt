@@ -1,0 +1,409 @@
+from Majority.Assembly use emit, kernel, read_chunk, table
+from Majority.Grid use Gate, both, either, input, mux, rows
+from Majority.Proof use Bits, majority, put, run, votes
+from Majority.Select use select
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Machine use
+    Instruction, Memory, Rights, Runs, after_label, branches, passes, perform, performs, read,
+    returns, written
+from RattleAssembly.Notation use
+    add, below, cmp, imm, indexed, jcc, rax, rcx, rdi, ret, rsi, size64, size8, vstore, vzeroupper
+from RattleAssembly.Operations use step_of
+from RattleAssembly.Proofs.Lanes use joined-cong, lane-joined, lane-lt
+from RattleAssembly.State use
+    Register, Registers, Size, Step, bits, done as finished, joined, lane, number, set_general,
+    set_vector
+from RattleAssembly.Wide use by_table
+from RattleAssembly.WideNotation use wide
+from native.Bits use
+    test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-div-two-pow, test_bit-mod-two-pow
+from native.Bool use leb, ltb, of_all_below
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Bit projection for real 512-bit vector operations, including truncation.
+lane-bit :
+    (s : Size) (v k i : ℕ) → i < bits s → test_bit (lane s k v) i ≡ test_bit v (bits s * k + i)
+unfolding lane
+lane-bit s v k i hi = rw (test_bit-mod-two-pow, test_bit-div-two-pow) grind_qf
+
+joined-bit : (s : Size) (count : ℕ) (f : ℕ → ℕ) (i : ℕ)
+    → i / bits s < count
+    → i % bits s < bits s
+    → bits s * (i / bits s) + i % bits s ≡ i
+    → test_bit (joined s count f) i ≡ test_bit (f (i / bits s)) (i % bits s)
+joined-bit s count f i a b c =
+    let h = lane-bit s (joined s count f) (i / bits s) (i % bits s) b in
+    let yes : ltb (i % bits s) (bits s) ≡ true = grind_qf in
+    sym (rw (lane-joined s _ count f a, test_bit-mod-two-pow, yes, c) at h)
+
+abbrev both512 : ℕ → ℕ → ℕ
+both512 a b = joined size8 64 λ k. bit_and (lane size8 k a) (lane size8 k b)
+
+abbrev either512 : ℕ → ℕ → ℕ
+either512 a b = joined size8 64 λ k. bit_or (lane size8 k a) (lane size8 k b)
+
+abbrev mux512 : ℕ → ℕ → ℕ → ℕ
+mux512 a b x =
+    joined size64 8
+      λ k. by_table size64 table 8 (lane size64 k a) (lane size64 k b) (lane size64 k x)
+
+both-bit : (a b i : ℕ) → i < 512 → test_bit (both512 a b) i ≡ (test_bit a i && test_bit b i)
+both-bit a b i hi =
+    let idx : 8 * (i / 8) + i % 8 ≡ i = omega in
+    rw (joined-bit size8 64 _ i omega omega idx, test_bit-bit_and, lane-bit size8 a _ _ omega,
+      lane-bit size8 b _ _ omega, idx)
+
+either-bit : (a b i : ℕ) → i < 512 → test_bit (either512 a b) i ≡ (test_bit a i || test_bit b i)
+either-bit a b i hi =
+    let idx : 8 * (i / 8) + i % 8 ≡ i = omega in
+    rw (joined-bit size8 64 _ i omega omega idx, test_bit-bit_or, lane-bit size8 a _ _ omega,
+      lane-bit size8 b _ _ omega, idx)
+
+mux-bit : (a b x i : ℕ)
+    → i < 512
+    → test_bit (mux512 a b x) i ≡ cond (test_bit x i) (test_bit b i) (test_bit a i)
+mux-bit a b x i hi =
+    let idx : 64 * (i / 64) + i % 64 ≡ i = omega in
+    rw (joined-bit size64 8 _ i omega omega idx,
+      select _ _ _ _ (lane-lt size64 _ _) (lane-lt size64 _ _) (lane-lt size64 _ _) omega,
+      lane-bit size64 a _ _ omega, lane-bit size64 b _ _ omega, lane-bit size64 x _ _ omega, idx)
+
+-- Track the registers defined on this iteration. ZMM31 is the fresh input.
+abbrev ready : (last h : ℕ) → List Gate → Bits → Bool
+ready last h [] t = t h
+ready last h (input j ∷ gs) t = leb j last && ready last h gs (put t 31 true)
+ready last h (both a ∷ gs) t = ltb (suc a) 31 && t a && t 31 && ready last h gs (put t (suc a) true)
+ready last h (mux a ∷ gs) t =
+    ltb (suc a) 31 && t a && t (suc a) && t 31 && ready last h gs (put t (suc a) true)
+ready last h (either ∷ gs) t = t 0 && t 31 && ready last h gs (put t 0 true)
+
+abbrev ok : ℕ → Bool
+ok h = ready (2 * h) h (rows h (2 * h)) (put (λ _. false) 0 true)
+
+ready-all : (h : ℕ) → h < 10 → ok h ≡ true
+ready-all h bound = of_all_below 10 ok refl h bound
+
+pub record Call : Type 0 where
+  pub h : ℕ
+  pub entry : Registers
+  pub initial : Memory
+
+abbrev pub base : Call → ℕ
+base c = c.entry.general rdi
+
+abbrev pub dst : Call → ℕ
+dst c = c.entry.general rsi
+
+abbrev pub ptr : Call → ℕ → ℕ
+ptr c j = read (base c + 8 * j) 8 c.initial
+
+abbrev pub Source : Call → ℕ → Type 0
+Source c a =
+    (j : ℕ) × (j ≤ 2 * c.h)
+    × (((base c + 8 * j ≤ a) × (a < base c + 8 * j + 8)) ⊎ ((ptr c j ≤ a) × (a < ptr c j + 1024)))
+
+abbrev pub Target : Call → ℕ → Type 0
+Target c a = (dst c ≤ a) × (a < dst c + 1024)
+
+abbrev pub permits : Call → Rights
+permits c = record { Reads = Source c; Writes = Target c }
+
+pub record Valid (c : Call) : Type 0 where
+  pub size : c.h < 10
+  pub tableFits : base c + 8 * (2 * c.h + 1) ≤ 2 ^ 64
+  pub outputFits : dst c + 1024 ≤ 2 ^ 64
+  pub inputFits : (j : ℕ) → j ≤ 2 * c.h → ptr c j + 1024 ≤ 2 ^ 64
+  pub apart : (a : ℕ) → Source c a → Target c a → ⊥
+
+abbrev pub Keep : Call → Memory → Type 0
+Keep c m = (a : ℕ) → Source c a → m a ≡ c.initial a
+
+-- Everything except RAX and RCX, including all SysV callee-saved registers.
+abbrev pub Saved : Call → Registers → Type 0
+Saved c s = (r : Register) → 2 ≤ number r → s.general r ≡ c.entry.general r
+
+abbrev pub bit : Call → (byte b : ℕ) → Bits
+bit c byte b k = test_bit (c.initial (ptr c (2 * c.h - k) + byte)) b
+
+abbrev pub Prefix : Call → ℕ → Memory → Type 0
+Prefix c n m =
+    (byte b : ℕ)
+    → byte < n
+    → b < 8
+    → test_bit (m (dst c + byte)) b ≡ ltb c.h (votes (bit c byte b) (suc (2 * c.h)))
+
+abbrev pub Post : Call → Registers → Memory → Type 0
+Post c s m =
+    Saved c s × Keep c m × Prefix c 1024 m × ((a : ℕ) → (Target c a → ⊥) → m a ≡ c.initial a)
+
+abbrev pub Go : Call → List Instruction → Registers → Memory → Type 0
+Go c = Runs (kernel c.h) (permits c) (Post c)
+
+abbrev chunk : Call → ℕ → ℕ → ℕ
+chunk c off j = read (ptr c j + off) 64 c.initial
+
+abbrev At : Call → ℕ → Registers → Type 0
+At c off s = Saved c s × (s.general rax ≡ off)
+
+load-pair : (c : Call)
+    → Valid c
+    → (off j z : ℕ) → off + 64 ≤ 1024
+    → j ≤ 2 * c.h
+    → (s : Registers) (m : Memory) → At c off s
+    → Keep c m
+    → (rest : List Instruction)
+    → ((u : Registers)
+        → At c off u
+        → u.vector ≡ (set_vector z (chunk c off j) s).vector
+        → Go c rest u m)
+    → Go c (read_chunk z j ++ rest) s m
+load-pair c valid off j z fits index s m at kept rest k =
+    let a = base c + 8 * j in
+    let addr : (s.general rdi + 0 + 8 * j) % 2 ^ 64 ≡ a = omega (at.0 rdi omega, valid.tableFits) in
+    let r : (i : ℕ) → i < 8 → Source c (a + i) = λ i hi. (j, index, inl (omega, omega)) in
+    let p : read a 8 m ≡ ptr c j = joined-cong size8 8 _ _ λ i hi. kept _ (r i hi) in
+    let b = ptr c j + off in
+    let baddr : (ptr c j + off * 1 + 0) % 2 ^ 64 ≡ b = omega (valid.inputFits j index) in
+    let q : (i : ℕ) → i < 64 → Source c (b + i) = λ i hi. (j, index, inr (omega, omega)) in
+    let v : read b 64 m ≡ chunk c off j = joined-cong size8 64 _ _ λ i hi. kept _ (q i hi) in
+    let t = set_general rcx (ptr c j) s in
+    let u = set_vector z (chunk c off j) t in
+    performs t m (rw addr r, (rw (addr, p), refl))
+      (performs u m (rw (at.1, baddr) q, (rw (at.1, baddr, v), refl))
+        (k u (λ r hr. grind_qf (at.0 r hr), at.1) refl))
+
+abbrev X : Call → ℕ → ℕ → Bits
+X c off i k = test_bit (chunk c off (2 * c.h - k)) i
+
+abbrev File : Type 0
+File = ℕ → Bits
+
+abbrev Matches : Call → ℕ → Registers → Bits → ℕ → File → Type 0
+Matches c off s t k d =
+    (i : ℕ)
+    → i < 512
+    → ((a : ℕ) → a < 31 → t a ≡ true → test_bit (s.vector a) i ≡ d i a)
+      × (t 31 ≡ true → test_bit (s.vector 31) i ≡ X c off i k)
+
+save : (c : Call) (off : ℕ) (s : Registers) (t : Bits) (k : ℕ) (d : File)
+    → Matches c off s t k d
+    → (r v : ℕ) → r < 31
+    → (f : Bits) → ((i : ℕ) → i < 512 → test_bit v i ≡ f i)
+    → Matches c off (set_vector r v s) (put t r true) k λ i. put (d i) r (f i)
+save c off s t k d matches r v hr f correct i hi =
+    (λ a ha live. grind_qf (correct i hi, (matches i hi).0 a ha),
+      λ live. grind_qf ((matches i hi).1))
+
+abbrev Result : Call → ℕ → Registers → List Gate → ℕ → File → Type 0
+Result c off u gs k d =
+    (i : ℕ) → i < 512 → test_bit (u.vector c.h) i ≡ run (X c off i) gs k (d i) c.h
+
+execute : (c : Call)
+    → Valid c
+    → (off : ℕ) → off + 64 ≤ 1024
+    → (m : Memory) → Keep c m
+    → (rest : List Instruction) (gs : List Gate) (s : Registers) → At c off s
+    → (t : Bits) (k : ℕ) (d : File) → Matches c off s t k d
+    → ready (2 * c.h) c.h gs t ≡ true
+    → ((u : Registers) → At c off u → Result c off u gs k d → Go c rest u m)
+    → Go c (emit (2 * c.h) gs ++ rest) s m
+execute c v off fits m kept rest [] s at t k d inv ok' done =
+    done s at λ i hi. (inv i hi).0 c.h (omega v.size) ok'
+execute c v off fits m kept rest (input j ∷ gs) s at t k d inv ok' done =
+    load-pair c v off (2 * c.h - j) 31 fits omega s m at kept (emit (2 * c.h) gs ++ rest)
+      λ u next-at same.
+        execute c v off fits m kept rest gs u next-at (put t 31 true) j d
+          (λ i hi. rw same (λ a ha live. grind_qf ((inv i hi).0 a ha), λ _. refl)) grind_qf done
+execute c v off fits m kept rest (both a ∷ gs) s at t k d inv ok' done =
+    let f : Bits = λ i. d i a && X c off i k in
+    let w = both512 (s.vector a) (s.vector 31) in
+    let eq : a + 1 ≡ suc a = omega in
+    let u = set_vector (suc a) w s in
+    performs u m (rw eq, refl)
+      (execute c v off fits m kept rest gs u at (put t (suc a) true) k
+        (λ i. put (d i) (suc a) (f i))
+        (save c off s t k d inv (suc a) w grind_qf f
+          λ i hi. rw (both-bit _ _ i hi, (inv i hi).0 a grind_qf grind_qf, (inv i hi).1 grind_qf))
+        grind_qf done)
+execute c v off fits m kept rest (mux a ∷ gs) s at t k d inv ok' done =
+    let f : Bits = λ i. cond (X c off i k) (d i a) (d i (suc a)) in
+    let w = mux512 (s.vector (suc a)) (s.vector a) (s.vector 31) in
+    let eq : a + 1 ≡ suc a = omega in
+    let u = set_vector (suc a) w s in
+    performs u m (rw eq, refl)
+      (execute c v off fits m kept rest gs u at (put t (suc a) true) k
+        (λ i. put (d i) (suc a) (f i))
+        (save c off s t k d inv (suc a) w grind_qf f λ i hi. rw (mux-bit _ _ _ i hi,
+          (inv i hi).0 a grind_qf grind_qf, (inv i hi).0 (suc a) grind_qf grind_qf,
+          (inv i hi).1 grind_qf))
+        grind_qf done)
+execute c v off fits m kept rest (either ∷ gs) s at t k d inv ok' done =
+    let f : Bits = λ i. d i 0 || X c off i k in
+    let w = either512 (s.vector 0) (s.vector 31) in
+    let u = set_vector 0 w s in
+    performs u m (refl, refl)
+      (execute c v off fits m kept rest gs u at (put t 0 true) k (λ i. put (d i) 0 (f i))
+        (save c off s t k d inv 0 w omega f
+          λ i hi. rw (either-bit _ _ i hi, (inv i hi).0 0 omega grind_qf, (inv i hi).1 grind_qf))
+        grind_qf done)
+
+abbrev Tail : Call → List Instruction
+Tail c = [ wide (vstore (indexed rsi rax size8 0) c.h), add rax (imm 64), cmp rax (imm 1024),
+    jcc below 0, vzeroupper, ret ]
+
+abbrev Correct : Call → ℕ → Registers → Type 0
+Correct c off s =
+    (i : ℕ) → i < 512 → test_bit (s.vector c.h) i ≡ ltb c.h (votes (X c off i) (suc (2 * c.h)))
+
+body : (c : Call)
+    → Valid c
+    → (off : ℕ) → off + 64 ≤ 1024
+    → (m : Memory) → Keep c m
+    → (s : Registers) → At c off s
+    → ((u : Registers) → At c off u → Correct c off u → Go c (Tail c) u m)
+    → Go c (after_label 0 (kernel c.h)) s m
+body c v off fits m kept s at finish =
+    load-pair c v off (2 * c.h) 0 fits omega s m at kept
+      (emit (2 * c.h) (rows c.h (2 * c.h)) ++ Tail c)
+      λ u ua same.
+        let index : 2 * c.h - 0 ≡ 2 * c.h = omega in
+        execute c v off fits m kept (Tail c) (rows c.h (2 * c.h)) u ua (put (λ _. false) 0 true) 0
+          (λ i. put (λ _. false) 0 (X c off i 0))
+          (λ i hi. rw (same, index) (λ a ha live. grind_qf, λ wrong. absurd (grind_qf wrong)))
+          (ready-all c.h v.size)
+          λ w wa correct. finish w wa λ i hi. correct i hi ∙ majority c.h v.size (X c off i)
+
+votes-same : (x y : Bits) (n : ℕ) → ((j : ℕ) → x j ≡ y j) → votes x n ≡ votes y n
+votes-same x y zero same = refl
+votes-same x y (suc n) same = rw (votes-same x y n same, same n)
+
+output : (c : Call) (off : ℕ) (s : Registers)
+    → Correct c off s
+    → (byte b : ℕ) → off ≤ byte
+    → byte < off + 64
+    → b < 8
+    → test_bit (lane size8 (byte - off) (s.vector c.h)) b
+      ≡ ltb c.h (votes (bit c byte b) (suc (2 * c.h)))
+output c off s correct byte b lo hi hb =
+    let i = 8 * (byte - off) + b in
+    let x = X c off i in
+    let y = bit c byte b in
+    let eq : (j : ℕ) → x j ≡ y j = λ j.
+      let p = ptr c (2 * c.h - j) in
+      let idx : p + off + (byte - off) ≡ p + byte = omega in
+      let keep : ltb b 8 ≡ true = grind_qf in
+      sym (lane-bit size8 (read (p + off) 64 c.initial) (byte - off) b hb)
+      ∙ rw (lane-joined size8 (byte - off) 64 _ omega, test_bit-mod-two-pow, keep, idx) in
+    lane-bit size8 (s.vector c.h) (byte - off) b hb
+    ∙ correct i omega
+    ∙ rw (votes-same x y (suc (2 * c.h)) eq)
+
+abbrev Frame : Call → Memory → Type 0
+Frame c m = (a : ℕ) → (Target c a → ⊥) → m a ≡ c.initial a
+
+abbrev Inv : Call → ℕ → Memory → Type 0
+Inv c off m = Prefix c off m × Frame c m
+
+abbrev store : Call → ℕ → Registers → Memory → Memory
+store c off s m = written (dst c + off) 64 (s.vector c.h) m
+
+extend : (c : Call) (off : ℕ)
+    → off + 64 ≤ 1024
+    → (s : Registers) → Correct c off s
+    → (m : Memory) → Inv c off m
+    → Inv c (off + 64) (store c off s m)
+extend c off fits s correct m inv = (pref, frame)
+  where
+    pref : Prefix c (off + 64) (store c off s m)
+    pref byte b hi hb =
+        let cases : (byte < off) ⊎ (off ≤ byte) = omega in
+        elim cases [
+          | inl before ↦
+              let early : leb (dst c + off) (dst c + byte) ≡ false = grind_qf in
+              rw early (inv.0 byte b before hb)
+          | inr later ↦
+              let inside : (leb (dst c + off) (dst c + byte)
+                    && ltb (dst c + byte) (dst c + off + 64))
+                  ≡ true =
+                grind_qf in
+              let dist : dst c + byte - (dst c + off) ≡ byte - off = omega in
+              rw (inside, dist) (output c off s correct byte b later hi hb)
+        ]
+
+    frame : Frame c (store c off s m)
+    frame a other =
+        let beyond : (leb (dst c + off) a && ltb a (dst c + off + 64)) ≡ false =
+          grind_qf only (fits, other) in
+        rw beyond (inv.1 a other)
+
+abbrev after-step : Step → Registers → Registers
+after-step (finished s) _ = s
+after-step _ s = s
+
+abbrev step : Instruction → Registers → Registers
+step (perform op) s = after-step (step_of op s) s
+step _ s = s
+
+abbrev Continue : Call → ℕ → Type 0
+Continue c pos =
+    pos < 1024
+    → (m : Memory) → Inv c pos m
+    → (s : Registers) → At c pos s
+    → Go c (after_label 0 (kernel c.h)) s m
+
+iteration : (c : Call)
+    → Valid c
+    → (off : ℕ) → off + 64 ≤ 1024
+    → Continue c (off + 64)
+    → (m : Memory) → Inv c off m
+    → (s : Registers) → At c off s
+    → Go c (after_label 0 (kernel c.h)) s m
+iteration c v off fits again m inv s at =
+    let kept : Keep c m = λ a source. inv.1 a (v.apart a source) in
+    body c v off omega m kept s at λ u ua correct.
+      let m' = store c off u m in
+      let a = step (add rax (imm 64)) u in
+      let b = step (cmp rax (imm 1024)) a in
+      let addr : (u.general rsi + u.general rax * 1 + 0) % 2 ^ 64 ≡ dst c + off =
+        omega (ua.0 rsi omega, ua.1, v.outputFits) in
+      let dest : (i : ℕ) → i < 64 → Target c (dst c + off + i) = λ i hi. (omega, omega) in
+      let saved : Saved c b = λ r hr. grind_qf (ua.0 r hr) in
+      let inc : b.general rax ≡ off + 64 = omega ua.1 in
+      let more : Inv c (off + 64) m' = extend c off omega u correct m inv in
+      let cases : (off + 64 < 1024) ⊎ (off + 64 ≡ 1024) = omega in
+      performs u m' (rw addr dest, (refl, rw addr))
+        (performs a m' (refl, refl)
+          (performs b m' (refl, refl)
+            (elim cases [
+              | inl prior ↦
+                  branches true (ap some (grind_qf ua.1)) (again prior m' more b (saved, inc))
+              | inr last ↦
+                  let keep : Keep c m' = λ addr source. more.1 addr (v.apart addr source) in
+                  let final = step vzeroupper b in
+                  branches false (ap some (grind_qf ua.1)) (
+                    performs final m' (refl, refl)
+                      (returns (saved, keep, rw last at more.0, more.1)))
+            ])))
+
+-- This induction is over remaining cache lines, with byte offset off.
+loop : (c : Call)
+    → Valid c
+    → (left off : ℕ) → off + 64 * suc left ≡ 1024
+    → (m : Memory) → Inv c off m
+    → (s : Registers) → At c off s
+    → Go c (after_label 0 (kernel c.h)) s m
+loop c v zero off last = iteration c v off omega λ prior. absurd omega
+loop c v (suc left) off count = iteration c v off omega λ _. loop c v left (off + 64) omega
+
+pub implements-majority :
+    (c : Call) → Valid c → Runs (kernel c.h) (permits c) (Post c) (kernel c.h) c.entry c.initial
+implements-majority c v =
+    let s = set_general rax 0 c.entry in
+    performs s c.initial (refl, refl)
+      (passes (
+        loop c v 15 0 refl c.initial (λ byte b ht hb. absurd omega, λ _ _. refl) s
+          (λ r hr. grind_qf, refl)))

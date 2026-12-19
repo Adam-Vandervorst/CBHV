@@ -1,0 +1,77 @@
+from Majority.Assembly use table
+from Majority.Grid use Gate, both, either, input, mux, rows
+from Majority.Proof use Bits, majority, put, run, votes
+from Majority.Select use select
+from Prim.Native.Nat use bit_and, bit_or, suc, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌
+from RattleAssembly.State use size64
+from RattleAssembly.Wide use by_table
+from native.Bits use
+    test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-mod-two-pow, zero-test_bit
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌∙◌, ◌≡◌
+
+abbrev pub Words : Type 0
+Words = ℕ → ℕ
+
+abbrev pub digit : Words → ℕ → Bits
+digit x i a = test_bit (x a) i
+
+abbrev pub blend : ℕ → ℕ → ℕ → ℕ
+blend a b x = by_table size64 table 8 (a % 2 ^ 64) (b % 2 ^ 64) (x % 2 ^ 64)
+
+blend-bit : (a b x i : ℕ)
+    → i < 64
+    → test_bit (blend a b x) i ≡ cond (test_bit x i) (test_bit b i) (test_bit a i)
+blend-bit a b x i hi =
+    select (a % 2 ^ 64) (b % 2 ^ 64) (x % 2 ^ 64) i omega omega omega hi
+    ∙ simp test_bit-mod-two-pow grind_qf
+
+-- One u64 lane, using Rattle's VPTERNLOGQ truth-table semantics.
+abbrev pub lane : Words → List Gate → ℕ → Words → Words
+lane x [] k d = d
+lane x (input j ∷ gs) k d = lane x gs j d
+lane x (both a ∷ gs) k d = lane x gs k (put d (suc a) (bit_and (d a) (x k)))
+lane x (mux a ∷ gs) k d = lane x gs k (put d (suc a) (blend (d (suc a)) (d a) (x k)))
+lane x (either ∷ gs) k d = lane x gs k (put d 0 (bit_or (d 0) (x k)))
+
+abbrev Matches : ℕ → Words → Bits → Type 0
+Matches i d b = (a : ℕ) → test_bit (d a) i ≡ b a
+
+write : (i : ℕ) (d : Words) (b : Bits) (a v : ℕ) (y : Bool)
+    → Matches i d b
+    → test_bit v i ≡ y
+    → Matches i (put d a v) (put b a y)
+write i d b a v y inv eq z = grind_qf (inv z)
+
+lift : (i : ℕ)
+    → i < 64
+    → (x : Words) (gs : List Gate) (k : ℕ) (d : Words) (b : Bits) → Matches i d b
+    → Matches i (lane x gs k d) (run (digit x i) gs k b)
+lift i hi x [] k d b inv = inv
+lift i hi x (input j ∷ gs) k d b inv = lift i hi x gs j d b inv
+lift i hi x (both a ∷ gs) k d b inv =
+    let v = bit_and (d a) (x k) in
+    let y = b a && digit x i k in
+    lift i hi x gs k (put d (suc a) v) (put b (suc a) y)
+      (write i d b (suc a) v y inv (rw (test_bit-bit_and, inv a)))
+lift i hi x (mux a ∷ gs) k d b inv =
+    let v = blend (d (suc a)) (d a) (x k) in
+    let y = cond (digit x i k) (b a) (b (suc a)) in
+    lift i hi x gs k (put d (suc a) v) (put b (suc a) y)
+      (write i d b (suc a) v y inv (rw (blend-bit _ _ _ i hi, inv a, inv (suc a))))
+lift i hi x (either ∷ gs) k d b inv =
+    let v = bit_or (d 0) (x k) in
+    let y = b 0 || digit x i k in
+    lift i hi x gs k (put d 0 v) (put b 0 y) (write i d b 0 v y inv (rw (test_bit-bit_or, inv 0)))
+
+pub lane-majority : (h : ℕ)
+    → h < 10
+    → (x : Words) (i : ℕ) → i < 64
+    → test_bit (lane x (rows h (2 * h)) 0 (put (λ _. 0) 0 (x 0)) h) i
+      ≡ ltb h (votes (digit x i) (suc (2 * h)))
+lane-majority h hh x i hi =
+    lift i hi x (rows h (2 * h)) 0 (put (λ _. 0) 0 (x 0)) (put (λ _. false) 0 (digit x i 0))
+      (λ a. grind_qf (zero-test_bit i)) h
+    ∙ majority h hh (digit x i)

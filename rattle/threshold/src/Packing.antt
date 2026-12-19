@@ -1,0 +1,220 @@
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_and-le_right, bit_and-mod-two-pow, bit_and-two-pow-sub-one
+from native.Bool use eq_of_all_below, ltb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- One byte in one cache line, for arbitrary input bytes. Shifts within a
+-- machine lane can bring bits from the next byte; the masks discard them.
+abbrev pub vote : ℕ → ℕ → ℕ
+vote x i = x / 2 ^ i % 2
+
+abbrev pub sum : {A : Type 0} → (A → ℕ) → List A → ℕ
+sum f [] = 0
+sum f (x ∷ xs) = f x + sum f xs
+
+abbrev pub fold : {A : Type 0} → ℕ → (A → ℕ) → List A → ℕ
+fold m f [] = 0
+fold m f (x ∷ xs) = (f x + fold m f xs) % m
+
+abbrev pub All : {A : Type 0} → (A → Type 0) → List A → Type 0
+All p [] = Unit
+All p (x ∷ xs) = p x × All p xs
+
+abbrev pub votes : List ℕ → ℕ → ℕ
+votes xs i = sum (λ x. vote x i) xs
+
+bounded : (xs : List ℕ) (i : ℕ) → votes xs i ≤ length xs
+bounded [] i = omega
+bounded (x ∷ xs) i = omega (bounded xs i)
+
+abbrev pub pack : (a b c d : ℕ) → ℕ
+pack a b c d = a + 4 * b + 16 * c + 64 * d
+
+abbrev pub stripe : (x i : ℕ) → ℕ
+stripe x i = bit_and (x / 2 ^ i) 0x55
+
+pub stripe-value : (x i : ℕ)
+    → x < 256
+    → i < 2
+    → stripe x i ≡ pack (vote x i) (vote x (i + 2)) (vote x (i + 4)) (vote x (i + 6))
+stripe-value x i hx hi =
+    let check =
+      eq_of_all_below 512 (λ n. stripe (n % 256) (n / 256))
+        (λ n.
+          let v = n % 256 in
+          let a = n / 256 in pack (vote v a) (vote v (a + 2)) (vote v (a + 4)) (vote v (a + 6)))
+        refl (x + 256 * i) omega in
+    let byte : (x + 256 * i) % 256 ≡ x = omega in
+    let index : (x + 256 * i) / 256 ≡ i = omega in rw (byte, index) at check
+
+abbrev pub pair : List ℕ → ℕ → ℕ
+pair xs i = fold 256 (λ x. stripe x i) xs
+
+abbrev pub Triple : List ℕ → Type 0
+Triple xs = (length xs ≤ 3) × All (λ x. x < 256) xs
+
+pub pair-value : (xs : List ℕ) (i : ℕ)
+    → Triple xs
+    → i < 2
+    → pair xs i ≡ pack (votes xs i) (votes xs (i + 2)) (votes xs (i + 4)) (votes xs (i + 6))
+pair-value [] i valid hi = refl
+pair-value (x ∷ xs) i valid hi =
+    rw (stripe-value x i valid.1.0 hi, pair-value xs i (omega, valid.1.1) hi)
+      (omega (bounded xs i, bounded xs (i + 2), bounded xs (i + 4), bounded xs (i + 6)))
+
+-- Taking the lower or upper two bits from each nibble.
+pub low : (a b c d : ℕ) → a ≤ 3 → b ≤ 3 → c ≤ 3 → d ≤ 3 → bit_and (pack a b c d) 0x33 ≡ a + 16 * c
+low a b c d ha hb hc hd =
+    eq_of_all_below 256 (λ v. bit_and v 0x33) (λ v. v % 4 + 16 * (v / 16 % 4)) refl (pack a b c d)
+      omega
+    ∙ omega
+
+pub high :
+    (a b c d : ℕ) → a ≤ 3 → b ≤ 3 → c ≤ 3 → d ≤ 3 → bit_and (pack a b c d / 4) 0x33 ≡ b + 16 * d
+high a b c d ha hb hc hd =
+    eq_of_all_below 256 (λ v. bit_and (v / 4) 0x33) (λ v. v / 4 % 4 + 16 * (v / 64)) refl
+      (pack a b c d) omega
+    ∙ omega
+
+abbrev pub widen2 : List ℕ → ℕ → ℕ
+widen2 xs i = cond (ltb i 2) (bit_and (pair xs i) 0x33) (bit_and (pair xs (i - 2) / 4) 0x33)
+
+pub widen2-value :
+    (xs : List ℕ) (i : ℕ) → Triple xs → i < 4 → widen2 xs i ≡ votes xs i + 16 * votes xs (i + 4)
+widen2-value xs i ok hi =
+    let cases : (i < 2) ⊎ (2 ≤ i) = omega in
+    elim cases [
+      | inl h ↦
+          let branch : ltb i 2 ≡ true = grind_qf in
+          rw (branch, pair-value xs i ok h)
+            (low _ _ _ _ (omega (bounded xs i)) (omega (bounded xs (i + 2)))
+              (omega (bounded xs (i + 4))) (omega (bounded xs (i + 6))))
+      | inr h ↦
+          let j = i - 2 in
+          let branch : ltb i 2 ≡ false = grind_qf in
+          let u : j + 2 ≡ i = omega in
+          let v : j + 6 ≡ i + 4 = omega in
+          rw (branch, pair-value xs j ok omega)
+            (high (votes xs j) (votes xs (j + 2)) (votes xs (j + 4)) (votes xs (j + 6))
+                (omega (bounded xs j)) (omega (bounded xs (j + 2))) (omega (bounded xs (j + 4)))
+                (omega (bounded xs (j + 6)))
+              ∙ rw (u, v))
+    ]
+
+abbrev pub Group : Type 0
+Group = List (List ℕ)
+
+abbrev size4 : Group → ℕ
+size4 = sum length
+
+abbrev votes4 : Group → ℕ → ℕ
+votes4 g i = sum (λ xs. votes xs i) g
+
+bound4 : (g : Group) (i : ℕ) → votes4 g i ≤ size4 g
+bound4 [] i = omega
+bound4 (xs ∷ g) i = omega (bounded xs i, bound4 g i)
+
+abbrev pub Fifteen : Group → Type 0
+Fifteen g = (size4 g ≤ 15) × All Triple g
+
+abbrev pub nibble : Group → ℕ → ℕ
+nibble g i = fold 256 (λ xs. widen2 xs i) g
+
+pub nibble-value :
+    (g : Group) (i : ℕ) → Fifteen g → i < 4 → nibble g i ≡ votes4 g i + 16 * votes4 g (i + 4)
+nibble-value [] i ok hi = refl
+nibble-value (xs ∷ g) i ok hi =
+    rw (widen2-value xs i ok.1.0 hi, nibble-value g i (omega, ok.1.1) hi)
+      (omega (bound4 g i, bound4 g (i + 4), bounded xs i, bounded xs (i + 4)))
+
+abbrev pub widen4 : Group → ℕ → ℕ
+widen4 g i = cond (ltb i 4) (bit_and (nibble g i) 15) (bit_and (nibble g (i - 4) / 16) 15)
+
+pub widen4-value : (g : Group) (i : ℕ) → Fifteen g → i < 8 → widen4 g i ≡ votes4 g i
+widen4-value g i ok hi =
+    let cases : (i < 4) ⊎ (4 ≤ i) = omega in
+    elim cases [
+      | inl h ↦
+          let branch : ltb i 4 ≡ true = grind_qf in
+          rw (branch, nibble-value g i ok h, bit_and-two-pow-sub-one 4) (omega (bound4 g i))
+      | inr h ↦
+          let j = i - 4 in
+          let branch : ltb i 4 ≡ false = grind_qf in
+          let eq : j + 4 ≡ i = omega in
+          rw (branch, nibble-value g j ok omega, bit_and-two-pow-sub-one 4, eq)
+            (omega (bound4 g j, bound4 g i))
+    ]
+
+abbrev pub Block : Type 0
+Block = List Group
+
+abbrev pub size8 : Block → ℕ
+size8 = sum size4
+
+abbrev pub votes8 : Block → ℕ → ℕ
+votes8 bs i = sum (λ g. votes4 g i) bs
+
+bound8 : (bs : Block) (i : ℕ) → votes8 bs i ≤ size8 bs
+bound8 [] i = omega
+bound8 (g ∷ bs) i = omega (bound4 g i, bound8 bs i)
+
+abbrev pub Valid : Block → Type 0
+Valid bs = (size8 bs ≤ 255) × All Fifteen bs
+
+abbrev pub byte : Block → ℕ → ℕ
+byte bs i = fold 256 (λ g. widen4 g i) bs
+
+pub byte-value : (bs : Block) (i : ℕ) → Valid bs → i < 8 → byte bs i ≡ votes8 bs i
+byte-value [] i ok hi = refl
+byte-value (g ∷ bs) i ok hi =
+    rw (widen4-value g i ok.1.0 hi, byte-value bs i (omega, ok.1.1) hi)
+      (omega (bound4 g i, bound8 bs i))
+
+-- Across 255-input blocks one lane per bit is added modulo the chosen width.
+abbrev pub total : ℕ → List Block → ℕ → ℕ
+total modulus blocks i = fold modulus (λ bs. byte bs i) blocks
+
+abbrev pub spec : List Block → ℕ → ℕ
+spec blocks i = sum (λ bs. votes8 bs i) blocks
+
+pub total-value : (m : ℕ) (blocks : List Block) (i : ℕ)
+    → All Valid blocks
+    → sum size8 blocks < m
+    → i < 8
+    → (total m blocks i ≡ spec blocks i) × (spec blocks i ≤ sum size8 blocks)
+total-value m [] i ok bound hi = (refl, omega)
+total-value m (bs ∷ blocks) i ok bound hi =
+    let ih = total-value m blocks i ok.1 omega hi in
+    (rw (byte-value bs i ok.0 hi, ih.0) (mod-eq_of_lt (omega (bound8 bs i, ih.1))),
+      omega (bound8 bs i, ih.1))
+
+pub strict : (m : ℕ) (blocks : List Block) (i t : ℕ)
+    → All Valid blocks
+    → sum size8 blocks < m
+    → i < 8
+    → cond (ltb t (sum size8 blocks)) (ltb (t % m) (total m blocks i)) false ≡ ltb t (spec blocks i)
+strict m blocks i t ok bound hi =
+    let result = total-value m blocks i ok bound hi in
+    rw result.0 (grind_qf (result.1, λ (h : t < m). mod-eq_of_lt h))
+
+-- Whole-lane right shifts can bring the next byte's low bits across a
+-- boundary. A mask confined to the surviving bits erases that difference.
+masked : (k a b m : ℕ) → m < 2 ^ k → a % 2 ^ k ≡ b % 2 ^ k → bit_and a m ≡ bit_and b m
+masked k a b m hm eq =
+    let left : bit_and a m % 2 ^ k ≡ bit_and a m = mod-eq_of_lt (omega (bit_and-le_right a m)) in
+    let right : bit_and b m % 2 ^ k ≡ bit_and b m = mod-eq_of_lt (omega (bit_and-le_right b m)) in
+    rw (← left, ← right, bit_and-mod-two-pow k a m, bit_and-mod-two-pow k b m, eq)
+
+pub shift1 : (x : ℕ) → bit_and (x / 2 % 256) 0x55 ≡ bit_and (x % 256 / 2) 0x55
+shift1 x = masked 7 _ _ _ omega omega
+
+pub shift2 : (x : ℕ) → bit_and (x / 4 % 256) 0x33 ≡ bit_and (x % 256 / 4) 0x33
+shift2 x = masked 6 _ _ _ omega omega
+
+pub shift4 : (x : ℕ) → bit_and (x / 16 % 256) 0x0f ≡ bit_and (x % 256 / 16) 0x0f
+shift4 x = masked 4 _ _ _ omega omega

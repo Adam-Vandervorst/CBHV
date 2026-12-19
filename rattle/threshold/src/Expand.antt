@@ -1,0 +1,234 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssembly.Machine use Memory, performs
+from RattleAssembly.Notation use r8, size16, size32, size8, vand, vpsrl, vreg
+from RattleAssembly.State use Registers, set_vector
+from RattleAssembly.WideNotation use wide
+use Threshold.Assembly as A
+from Threshold.Assembly use Code, mask16, mask8
+from Threshold.Bank use
+    Cell, Progress, address, advance, first, fits, outside, peek, put, rights, row, slots, width
+from Threshold.Contract use Call, Mut, Outside, Valid, X, job, n, permits, threshold
+from Threshold.Flow use Go, Limit, Path, calc, pure-run
+from Threshold.Groups use Same, keep-byte
+from Threshold.Lanes use File, plus, rep
+from Threshold.Model use Bytes, High, Masks, tag
+from Threshold.Widen use high8, slot16-0, slot16-1, slot32-0, slot32-1, slot32-2, slot32-3
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub Tags : Call → Bool → File → Type 0
+Tags c l z =
+    Masks z
+    × (z 29 ≡ rep size32 mask8)
+    × (z 30 ≡ rep size32 mask16)
+    × (z 31 ≡ rep (width l) (threshold c))
+
+pub tags : (c : Call) (l : Bool) (z y : File) → Tags c l z → High y z → Tags c l y
+tags c l z y h kept =
+    ((kept.0 ∙ h.0.0, kept.1 ∙ h.0.1, kept.2 ∙ h.0.2), kept.3 ∙ h.1, kept.4 ∙ h.2, kept.5 ∙ h.3)
+
+abbrev pub cursor : Call → Bool → ℕ → ℕ
+cursor c l q = address c (first l q)
+
+abbrev addend : Call → Bool → Memory → ℕ → Registers → ℕ → ℕ
+addend c l m i s src = plus (width l) (s.vector src) (peek c m i)
+
+abbrev update : Call → Bool → Memory → ℕ → Registers → ℕ → Registers
+update c l m i s src = set_vector src (addend c l m i s src) s
+
+-- One VPADDW/D from memory, followed by one vector store.
+acc :
+    (c : Call) (l : Bool) (code : Code) (v : Valid c (width l)) (q d k : ℕ) (s : Registers)
+    (m : Memory) (src slot : ℕ)
+    → let i = first l q + slot in
+      let z = addend c l m i s src in
+      let mem = put c m i z in
+      s.general r8 ≡ cursor c l q
+      → i < slots l
+      → d + k ≤ n c
+      → Outside c (width l) m
+      → Progress c l m d k i
+      → Cell c l i d k (s.vector src)
+      → Path (job c (width l) code) (A.accumulate (width l) src slot) s m (update c l m i s src) mem
+        × Outside c (width l) mem
+        × Progress c l mem d k (i + 1)
+acc c l code v q d k s m src slot at8 hi bound out h a =
+    let i = first l q + slot in
+    let z = addend c l m i s src in
+    let t = update c l m i s src in
+    let addr : (s.general r8 + 0 + 64 * slot) % Limit ≡ address c i = omega (fits c l v i hi) in
+    let r : (b : ℕ) → b < 64 → (permits c (width l)).Reads (address c i + b) =
+      λ b hb. inr (rights c l i hi b hb) in
+    let w : (b : ℕ) → b < 64 → Mut c (width l) (address c i + b) =
+      λ b hb. inr (rights c l i hi b hb) in
+    let same : t.vector src ≡ z = grind_qf in
+    (λ rest cont.
+        performs t m (rw addr r, (rw addr, refl))
+          (performs t (put c m i z) (rw addr w, (refl, rw (addr, same))) cont),
+      outside c l m i z hi out, advance c l m d k i (s.vector src) v bound hi h a)
+
+expand :
+    (c : Call) (l : Bool) (code : Code) (v : Valid c (width l)) (q d k r : ℕ) (s : Registers)
+    (m : Memory) (rest : Code)
+    → q < 16
+    → d + k ≤ n c
+    → r < 8
+    → s.general r8 ≡ cursor c l q
+    → Tags c l s.vector
+    → Bytes s.vector (X c (64 * q)) d k
+    → Outside c (width l) m
+    → Progress c l m d k (row l q r)
+    → ((t : Registers) (u : Memory)
+        → t.general ≡ s.general
+        → High t.vector s.vector
+        → Same s.vector t.vector
+        → Outside c (width l) u
+        → Progress c l u d k (row l q (suc r))
+        → Go (job c (width l) code) rest t u)
+    → Go (job c (width l) code) (A.expand l r ++ rest) s m
+expand c false code v q d k r s m rest hq bound hr loc tag inv out h cont =
+    let j = job c (width false) code in
+    let pa = [ wide (vand size8 8 r (vreg 29)), wide (vpsrl size16 9 r 8) ] in
+    let a = calc pa s in
+    let src : a.vector 9 ≡ high8 (s.vector r) = let eq : eqb r 8 ≡ false = grind_qf in rw eq in
+    let e0 : (first false q + (2 * r)) ≡ row false q r = omega in
+    let c0 : Cell c false (first false q + (2 * r)) d k (a.vector 8) =
+      rw tag.1 (slot16-0 c q d k r s.vector hr inv) in
+    let pw0 = A.accumulate (width false) 8 (2 * r) in
+    let g0 = acc c false code v q d k a m 8 (2 * r) loc omega bound out (rw e0 h) c0 in
+    let w0 = update c false m (first false q + (2 * r)) a 8 in
+    let m0 = put c m (first false q + (2 * r)) (addend c false m (first false q + (2 * r)) a 8) in
+    let e1 : (first false q + (2 * r + 1)) ≡ (first false q + (2 * r)) + 1 = omega in
+    let c1 : Cell c false (first false q + (2 * r + 1)) d k (w0.vector 9) =
+      rw src (slot16-1 c q d k r s.vector hr inv) in
+    let pw1 = A.accumulate (width false) 9 (2 * r + 1) in
+    let g1 = acc c false code v q d k w0 m0 9 (2 * r + 1) loc omega bound g0.1 (rw e1 g0.2) c1 in
+    let w1 = update c false m0 (first false q + (2 * r + 1)) w0 9 in
+    let m1 =
+      put c m0 (first false q + (2 * r + 1))
+        (addend c false m0 (first false q + (2 * r + 1)) w0 9) in
+    let end : row false q (suc r) ≡ (first false q + (2 * r + 1)) + 1 = omega in
+    let same : Same s.vector w1.vector = λ i hi. grind_qf only hi in
+    pure-run j pa s m (tt, (tt, tt)) (pw0 ++ pw1 ++ rest)
+      (g0.0 (pw1 ++ rest)
+        (g1.0 rest (cont w1 m1 refl (refl, refl, refl, refl, refl, refl) same g1.1 (rw end g1.2))))
+expand c true code v q d k r s m rest hq bound hr loc tag inv out h cont =
+    let j = job c (width true) code in
+    let pa = [ wide (vand size8 8 r (vreg 29)), wide (vpsrl size16 9 r 8) ] in
+    let a = calc pa s in
+    let src : a.vector 9 ≡ high8 (s.vector r) = let eq : eqb r 8 ≡ false = grind_qf in rw eq in
+    let pb0 = [ wide (vand size8 10 8 (vreg 30)), wide (vpsrl size32 11 8 16) ] in
+    let b0 = calc pb0 a in
+    let e0 : (first true q + (4 * r + 0)) ≡ row true q r = omega in
+    let c0 : Cell c true (first true q + (4 * r + 0)) d k (b0.vector 10) =
+      let eq : 4 * r + 0 ≡ 4 * r = omega in
+      rw (tag.2, tag.1, eq) (slot32-0 c q d k r s.vector hr inv) in
+    let pw0 = A.accumulate (width true) 10 (4 * r + 0) in
+    let g0 = acc c true code v q d k b0 m 10 (4 * r + 0) loc omega bound out (rw e0 h) c0 in
+    let w0 = update c true m (first true q + (4 * r + 0)) b0 10 in
+    let m0 =
+      put c m (first true q + (4 * r + 0)) (addend c true m (first true q + (4 * r + 0)) b0 10) in
+    let e1 : (first true q + (4 * r + 0 + 1)) ≡ (first true q + (4 * r + 0)) + 1 = omega in
+    let c1 : Cell c true (first true q + (4 * r + 0 + 1)) d k (w0.vector 11) =
+      let eq : 4 * r + 0 ≡ 4 * r = omega in rw (tag.1, eq) (slot32-1 c q d k r s.vector hr inv) in
+    let pw1 = A.accumulate (width true) 11 (4 * r + 0 + 1) in
+    let g1 =
+      acc c true code v q d k w0 m0 11 (4 * r + 0 + 1) loc omega bound g0.1 (rw e1 g0.2) c1 in
+    let w1 = update c true m0 (first true q + (4 * r + 0 + 1)) w0 11 in
+    let m1 =
+      put c m0 (first true q + (4 * r + 0 + 1))
+        (addend c true m0 (first true q + (4 * r + 0 + 1)) w0 11) in
+    let pb2 = [ wide (vand size8 10 9 (vreg 30)), wide (vpsrl size32 11 9 16) ] in
+    let b2 = calc pb2 w1 in
+    let e2 : (first true q + (4 * r + 2)) ≡ (first true q + (4 * r + 0 + 1)) + 1 = omega in
+    let c2 : Cell c true (first true q + (4 * r + 2)) d k (b2.vector 10) =
+      rw (tag.2, src) (slot32-2 c q d k r s.vector hr inv) in
+    let pw2 = A.accumulate (width true) 10 (4 * r + 2) in
+    let g2 = acc c true code v q d k b2 m1 10 (4 * r + 2) loc omega bound g1.1 (rw e2 g1.2) c2 in
+    let w2 = update c true m1 (first true q + (4 * r + 2)) b2 10 in
+    let m2 =
+      put c m1 (first true q + (4 * r + 2)) (addend c true m1 (first true q + (4 * r + 2)) b2 10) in
+    let e3 : (first true q + (4 * r + 2 + 1)) ≡ (first true q + (4 * r + 2)) + 1 = omega in
+    let c3 : Cell c true (first true q + (4 * r + 2 + 1)) d k (w2.vector 11) =
+      let eq : 4 * r + 2 + 1 ≡ 4 * r + 3 = omega in
+      rw (src, eq) (slot32-3 c q d k r s.vector hr inv) in
+    let pw3 = A.accumulate (width true) 11 (4 * r + 2 + 1) in
+    let g3 =
+      acc c true code v q d k w2 m2 11 (4 * r + 2 + 1) loc omega bound g2.1 (rw e3 g2.2) c3 in
+    let w3 = update c true m2 (first true q + (4 * r + 2 + 1)) w2 11 in
+    let m3 =
+      put c m2 (first true q + (4 * r + 2 + 1))
+        (addend c true m2 (first true q + (4 * r + 2 + 1)) w2 11) in
+    let end : row true q (suc r) ≡ (first true q + (4 * r + 2 + 1)) + 1 = omega in
+    let same : Same s.vector w3.vector = λ i hi. grind_qf only hi in
+    pure-run j pa s m (tt, (tt, tt)) (pb0 ++ pw0 ++ pw1 ++ pb2 ++ pw2 ++ pw3 ++ rest)
+      (pure-run j pb0 a m (tt, (tt, tt)) (pw0 ++ pw1 ++ pb2 ++ pw2 ++ pw3 ++ rest)
+        (g0.0 (pw1 ++ pb2 ++ pw2 ++ pw3 ++ rest) (
+          g1.0 (pb2 ++ pw2 ++ pw3 ++ rest) (
+            pure-run j pb2 w1 m1 (tt, (tt, tt)) (pw2 ++ pw3 ++ rest)
+              (g2.0 (pw3 ++ rest) (
+                g3.0 rest (
+                  cont w3 m3 refl (refl, refl, refl, refl, refl, refl) same g3.1
+                    (rw end g3.2))))))))
+
+initial : (l : Bool) (q : ℕ) → row l q 0 ≡ first l q
+initial true q = omega
+initial false q = omega
+
+end-row : (l : Bool) (q : ℕ) → first l (q + 1) ≡ row l q 8
+end-row true q = omega
+end-row false q = omega
+
+rows :
+    (r : ℕ) (c : Call) (l : Bool) (code : Code) (v : Valid c (width l)) (q d k : ℕ) (s : Registers)
+    (m : Memory) (rest : Code)
+    → q < 16
+    → d + k ≤ n c
+    → r ≤ 8
+    → s.general r8 ≡ cursor c l q
+    → Tags c l s.vector
+    → Bytes s.vector (X c (64 * q)) d k
+    → Outside c (width l) m
+    → Progress c l m d k (first l q)
+    → ((t : Registers) (u : Memory)
+        → t.general ≡ s.general
+        → Tags c l t.vector
+        → Bytes t.vector (X c (64 * q)) d k
+        → Outside c (width l) u
+        → Progress c l u d k (row l q r)
+        → Go (job c (width l) code) rest t u)
+    → Go (job c (width l) code) (A.each r (A.expand l) ++ rest) s m
+rows zero c l code v q d k s m rest hq bound hr loc masks inv out h cont =
+    cont s m refl masks inv out (rw (initial l q) h)
+rows (suc r) c l code v q d k s m rest hq bound hr loc masks inv out h cont =
+    rw (append_assoc (A.each r (A.expand l)) (A.expand l r) rest) (
+      rows r c l code v q d k s m (A.expand l r ++ rest) hq bound omega loc masks inv out h
+        λ t u reg high totals post progress.
+          expand c l code v q d k r t u rest hq bound omega (rw reg loc) high totals post progress
+            λ a b g same low kept more.
+              cont a b (g ∙ reg) (tags c l t.vector a.vector high same)
+                (keep-byte t.vector a.vector (X c (64 * q)) d k low totals) kept more)
+
+pub expand-all :
+    (c : Call) (l : Bool) (code : Code) (v : Valid c (width l)) (q d k : ℕ) (s : Registers)
+    (m : Memory) (rest : Code)
+    → q < 16
+    → d + k ≤ n c
+    → s.general r8 ≡ cursor c l q
+    → Tags c l s.vector
+    → Bytes s.vector (X c (64 * q)) d k
+    → Outside c (width l) m
+    → Progress c l m d k (first l q)
+    → ((t : Registers) (u : Memory)
+        → t.general ≡ s.general
+        → Tags c l t.vector
+        → Outside c (width l) u
+        → Progress c l u d k (first l (q + 1))
+        → Go (job c (width l) code) rest t u)
+    → Go (job c (width l) code) (A.each 8 (A.expand l) ++ rest) s m
+expand-all c l code v q d k s m rest hq bound loc masks inv out h cont =
+    rows 8 c l code v q d k s m rest hq bound omega loc masks inv out h
+      λ t u g high _ post more. cont t u g high post (rw (end-row l q) more)

@@ -1,0 +1,139 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleAssembly.Notation use size16, size32, size8
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use lane
+from Threshold.Assembly use mask16, mask8
+from Threshold.Bank use Cell, first, index
+from Threshold.Contract use Call, X
+from Threshold.Lanes use File, band, joined-bit, lane-bit, rep, rep-bit, select16, select8, shr
+from Threshold.Model use Bytes
+from native.Bits use eq_of_test_bit-eq_of_lt, test_bit, test_bit-bit_and, test_bit_of_lt-two-pow
+from std.Bool use false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+band-at : (v mask i : ℕ)
+    → i < 512
+    → test_bit (band v (rep size32 mask)) i ≡ (test_bit v i && test_bit mask (i % 32))
+band-at v mask i hi =
+    let a = rep size32 mask in
+    let eq : 8 * (i / 8) + i % 8 ≡ i = omega in
+    rw (joined-bit size8 64 _ i omega omega eq, test_bit-bit_and,
+      lane-bit size8 v (i / 8) (i % 8) omega, lane-bit size8 a (i / 8) (i % 8) omega, eq,
+      rep-bit mask i hi)
+
+abbrev pub low8 : ℕ → ℕ
+low8 v = band v (rep size32 mask8)
+
+abbrev pub high8 : ℕ → ℕ
+high8 v = shr size16 v 8
+
+lo8 : (v j : ℕ) → j < 32 → lane size16 j (low8 v) ≡ lane size8 (2 * j) v
+lo8 v j hj =
+    eq_of_test_bit-eq_of_lt 16 _ _ (lane-lt size16 j _) (omega (lane-lt size8 (2 * j) v)) λ i hi.
+      let eq : (16 * j + i) % 16 ≡ i = omega in
+      let cases : (i < 8) ⊎ (8 ≤ i) = omega in
+      rw (lane-bit size16 _ j i hi, band-at v mask8 (16 * j + i) omega, select8, eq)
+        (elim cases [
+          | inl small ↦
+              let same : 8 * (2 * j) + i ≡ 16 * j + i = omega in
+              rw (lane-bit size8 v (2 * j) i small, same) grind_qf
+          | inr big ↦ rw (test_bit_of_lt-two-pow 8 _ i (lane-lt size8 (2 * j) v) big) grind_qf
+        ])
+
+hi8 : (v j : ℕ) → j < 32 → lane size16 j (high8 v) ≡ lane size8 (2 * j + 1) v
+unfolding lane
+hi8 v j hj =
+    rw (lane-joined size16 j 32 _ hj, ← lane-lane size8 size16 2 1 j v refl omega)
+      (omega (lane-lt size16 j v))
+
+abbrev pub low16 : ℕ → ℕ
+low16 v = band v (rep size32 mask16)
+
+abbrev pub high16 : ℕ → ℕ
+high16 v = shr size32 v 16
+
+lo16 : (v j : ℕ) → j < 16 → lane size32 j (low16 v) ≡ lane size16 (2 * j) v
+lo16 v j hj =
+    eq_of_test_bit-eq_of_lt 32 _ _ (lane-lt size32 j _) (omega (lane-lt size16 (2 * j) v)) λ i hi.
+      let eq : (32 * j + i) % 32 ≡ i = omega in
+      let cases : (i < 16) ⊎ (16 ≤ i) = omega in
+      rw (lane-bit size32 _ j i hi, band-at v mask16 (32 * j + i) omega, select16, eq)
+        (elim cases [
+          | inl small ↦
+              let same : 16 * (2 * j) + i ≡ 32 * j + i = omega in
+              rw (lane-bit size16 v (2 * j) i small, same) grind_qf
+          | inr big ↦ rw (test_bit_of_lt-two-pow 16 _ i (lane-lt size16 (2 * j) v) big) grind_qf
+        ])
+
+hi16 : (v j : ℕ) → j < 16 → lane size32 j (high16 v) ≡ lane size16 (2 * j + 1) v
+unfolding lane
+hi16 v j hj =
+    rw (lane-joined size32 j 16 _ hj, ← lane-lane size16 size32 2 1 j v refl omega)
+      (omega (lane-lt size32 j v))
+
+pub slot16-0 : (c : Call) (q d k r : ℕ) (z : File)
+    → r < 8
+    → Bytes z (X c (64 * q)) d k
+    → Cell c false (first false q + (2 * r)) d k (low8 (z r))
+slot16-0 c q d k r z hr h j hj =
+    let p = first false q + (2 * r) in
+    let e : p / 16 ≡ q = omega in
+    let b = j in
+    let f : index false p j ≡ 8 * (2 * b) + r = omega in
+    rw (lo8 (z r) b omega, f, e) (h r hr (2 * b) omega)
+
+pub slot16-1 : (c : Call) (q d k r : ℕ) (z : File)
+    → r < 8
+    → Bytes z (X c (64 * q)) d k
+    → Cell c false (first false q + (2 * r + 1)) d k (high8 (z r))
+slot16-1 c q d k r z hr h j hj =
+    let p = first false q + (2 * r + 1) in
+    let e : p / 16 ≡ q = omega in
+    let b = j in
+    let f : index false p j ≡ 8 * (2 * b + 1) + r = omega in
+    rw (hi8 (z r) b omega, f, e) (h r hr (2 * b + 1) omega)
+
+pub slot32-0 : (c : Call) (q d k r : ℕ) (z : File)
+    → r < 8
+    → Bytes z (X c (64 * q)) d k
+    → Cell c true (first true q + (4 * r)) d k (low16 (low8 (z r)))
+slot32-0 c q d k r z hr h j hj =
+    let p = first true q + (4 * r) in
+    let e : p / 32 ≡ q = omega in
+    let b = 2 * j in
+    let f : index true p j ≡ 8 * (2 * b) + r = omega in
+    rw (lo16 _ j hj, lo8 (z r) b omega, f, e) (h r hr (2 * b) omega)
+
+pub slot32-1 : (c : Call) (q d k r : ℕ) (z : File)
+    → r < 8
+    → Bytes z (X c (64 * q)) d k
+    → Cell c true (first true q + (4 * r + 1)) d k (high16 (low8 (z r)))
+slot32-1 c q d k r z hr h j hj =
+    let p = first true q + (4 * r + 1) in
+    let e : p / 32 ≡ q = omega in
+    let b = 2 * j + 1 in
+    let f : index true p j ≡ 8 * (2 * b) + r = omega in
+    rw (hi16 _ j hj, lo8 (z r) b omega, f, e) (h r hr (2 * b) omega)
+
+pub slot32-2 : (c : Call) (q d k r : ℕ) (z : File)
+    → r < 8
+    → Bytes z (X c (64 * q)) d k
+    → Cell c true (first true q + (4 * r + 2)) d k (low16 (high8 (z r)))
+slot32-2 c q d k r z hr h j hj =
+    let p = first true q + (4 * r + 2) in
+    let e : p / 32 ≡ q = omega in
+    let b = 2 * j in
+    let f : index true p j ≡ 8 * (2 * b + 1) + r = omega in
+    rw (lo16 _ j hj, hi8 (z r) b omega, f, e) (h r hr (2 * b + 1) omega)
+
+pub slot32-3 : (c : Call) (q d k r : ℕ) (z : File)
+    → r < 8
+    → Bytes z (X c (64 * q)) d k
+    → Cell c true (first true q + (4 * r + 3)) d k (high16 (high8 (z r)))
+slot32-3 c q d k r z hr h j hj =
+    let p = first true q + (4 * r + 3) in
+    let e : p / 32 ≡ q = omega in
+    let b = 2 * j + 1 in
+    let f : index true p j ≡ 8 * (2 * b + 1) + r = omega in
+    rw (hi16 _ j hj, hi8 (z r) b omega, f, e) (h r hr (2 * b + 1) omega)

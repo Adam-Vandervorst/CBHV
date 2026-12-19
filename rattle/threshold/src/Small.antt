@@ -1,0 +1,126 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from RattleAssembly.Machine use Memory, after_label, branches, passes, performs, returns
+from RattleAssembly.Notation use
+    add, below, cmp, imm, jcc, label, mov, r10, r11, r9, rcx, rdi, rdx, reg, ret, rsi, size8,
+    vzeroupper
+from RattleAssembly.State use Registers
+from RattleAssembly.WideNotation use vpbroadcast_general
+use Threshold.Assembly as A
+from Threshold.Assembly use Code
+from Threshold.Contract use
+    Call, Outside, Prefix, Saved, Solves, Valid, base, commit, dst, job, n, table, threshold
+from Threshold.Finish use compare, finish
+from Threshold.Flow use Go, Here, calc, held, pure-run, step
+from Threshold.Groups use Full, packed
+from Threshold.Lanes use rep
+from Threshold.Loop use Links, count, four
+from Threshold.Model use Masks
+from Threshold.Transpose use carry-save
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev next : Code
+next = [ add r9 (imm 64), cmp r9 (imm 1024), jcc below 3, vzeroupper, ret ]
+
+abbrev tail : Code
+tail = A.compare_bytes ++ A.finish ++ next
+
+abbrev start : Code → Code
+start full = [ mov r10 (reg rdi), mov r11 (reg rsi) ] ++ A.clear 0 8 ++ (label 4 ∷ four full tail)
+
+abbrev Inv : Call → ℕ → Registers → Type 0
+Inv c off s =
+    Saved c s
+    × (s.general rdi ≡ base c)
+    × (s.general rsi ≡ n c)
+    × (s.general rcx ≡ dst c)
+    × (s.general r9 ≡ off)
+    × Masks s.vector
+    × (s.vector 31 ≡ rep size8 (threshold c))
+
+keep : (c : Call) (off : ℕ) (s t : Registers) → Inv c off s → held s t → Inv c off t
+keep c off s t inv f = (λ r hr. f.0 r omega omega ∙ inv.0 r hr, f.0 rdi omega omega ∙ inv.1,
+    f.0 rsi omega omega ∙ inv.2, f.0 rcx omega omega ∙ inv.3, f.0 r9 omega omega ∙ inv.4,
+    (f.1.0 ∙ inv.5.0, f.1.1 ∙ inv.5.1, f.1.2 ∙ inv.5.2), f.1.5 ∙ inv.6)
+
+loop : (fuel : ℕ) (c : Call) (v : Valid c size8) (code full : Code)
+    → after_label 3 code ≡ start full
+    → Links code full tail
+    → Full full
+    → (off : ℕ) → off + 64 * fuel ≡ 1024
+    → off < 1024
+    → (m : Memory) (s : Registers) → Prefix c off m
+    → Outside c size8 m
+    → Inv c off s
+    → Go (job c size8 code) (start full) s m
+loop zero c v code full target links pack off eq lt m s pref out inv = absurd omega
+loop (suc f) c v code full target links pack off eq lt m s pref out inv =
+    let j = job c size8 code in
+    let p = [ mov r10 (reg rdi), mov r11 (reg rsi) ] in
+    let u = calc p s in
+    let loc : Here (table c size8 code v off omega m out) 0 u =
+      (omega (inv.1, v.baseFits), inv.4) in
+    pure-run j p s m (tt, (tt, tt)) (A.clear 0 8 ++ (label 4 ∷ four full tail))
+      (count j full tail m (table c size8 code v off omega m out) u 0 (n c) (omega v.countFits)
+        omega links pack loc inv.2 inv.5
+        λ t fr totals.
+          let h = keep c off s t inv (λ r hr skip. fr.0 r hr skip ∙ grind_qf, fr.1) in
+          let a = calc A.compare_bytes t in
+          let planes = compare t c off v totals h.6 in
+          pure-run j A.compare_bytes t m (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt,
+              (tt, (tt, (tt, (tt, tt))))))))))))))))
+            (A.finish ++ next)
+            (finish c size8 code next v off omega m a pref out h.3 h.4 h.5 planes
+              λ b value reg high pre post.
+                let mem = commit c off value m in
+                let inc = [ add r9 (imm 64), cmp r9 (imm 1024) ] in
+                let d = calc inc b in
+                let off0 : b.general r9 ≡ off = rw reg h.4 in
+                let ok : Inv c (off + 64) d = (λ r hr. grind_qf (h.0 r hr, reg), rw reg h.1,
+                  rw reg h.2, rw reg h.3, omega, (high.0 ∙ h.5.0, high.1 ∙ h.5.1, high.2 ∙ h.5.2),
+                  high.5 ∙ h.6) in
+                let cases : (off + 64 < 1024) ⊎ (off + 64 ≡ 1024) = omega in
+                pure-run j inc b mem (tt, (tt, tt)) [ jcc below 3, vzeroupper, ret ]
+                  (elim cases [
+                    | inl more ↦ branches true (ap some grind_qf) (
+                        rw target (
+                          loop f c v code full target links pack (off + 64) omega more mem d pre
+                            post ok))
+                    | inr last ↦ branches false (ap some grind_qf) (
+                        performs (step vzeroupper d) mem (refl, refl)
+                          (returns (ok.0, post, rw last at pre)))
+                  ])))
+
+abbrev init : Code
+init = A.masks ++ [ vpbroadcast_general size8 31 rdx, mov r9 (imm 0) ]
+
+small : (code full : Code)
+    → code ≡ init ++ (label 3 ∷ start full)
+    → after_label 3 code ≡ start full
+    → Links code full tail
+    → Full full
+    → Solves size8 code
+small code full shape target links pack c v =
+    let j = job c size8 code in
+    let s = calc init c.entry in
+    let inv : Inv c 0 s = (λ r hr. grind_qf, refl, refl, refl, refl, (refl, refl, refl), refl) in
+    let run : Go j (init ++ (label 3 ∷ start full)) c.entry c.initial =
+      pure-run j init c.entry c.initial (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt))))))))
+        (label 3 ∷ start full)
+        (passes (
+          loop 16 c v code full target links pack 0 refl omega c.initial s
+            (λ a b ha hb. absurd omega) (λ a other. refl) inv)) in
+    rw (sym shape) at run
+
+pub packed-8 : Solves size8 (A.small A.fifteen)
+packed-8 =
+    small (A.small A.fifteen) A.fifteen refl refl
+      record { l4 = refl; l5 = refl; l6 = refl; l7 = refl; l8 = refl; l9 = refl } packed
+
+pub carry-8 : Solves size8 (A.small A.fast15)
+carry-8 =
+    small (A.small A.fast15) A.fast15 refl refl
+      record { l4 = refl; l5 = refl; l6 = refl; l7 = refl; l8 = refl; l9 = refl } carry-save

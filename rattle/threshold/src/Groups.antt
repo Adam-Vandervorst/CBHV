@@ -1,0 +1,238 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssembly.Machine use Memory
+from RattleAssembly.Notation use size64, size8, vand, vpadd, vpsrl, vreg
+from RattleAssembly.State use Registers
+from RattleAssembly.WideNotation use wide
+use Threshold.Assembly as A
+from Threshold.Assembly use Code
+from Threshold.Flow use
+    Frame, Here, Job, Path, Table, calc, fetch, link, mask-keep, move, pure, pure-run
+from Threshold.Lanes use File, zeroed
+from Threshold.Model use
+    Bytes, Masks, Nibs, Pairs, byte-at, join-nib, join-pair, nib-at, pair-at, push, tab2, tab4,
+    tab8, zeros, zeros2, zeros4
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub Same : File → File → Type 0
+Same z y = (r : ℕ) → r < 8 → y r ≡ z r
+
+abbrev pub Lower : File → File → Type 0
+Lower z y = Same z y × ((r : ℕ) → r < 4 → y (8 + r) ≡ z (8 + r))
+
+pub keep-nib : (z y x : File) (d n : ℕ) → Lower z y → Nibs z x d n → Nibs y x d n
+keep-nib z y x d n low inv r hr j hj = rw (low.1 r hr) (inv r hr j hj)
+
+pub keep-byte : (z y x : File) (d n : ℕ) → Same z y → Bytes z x d n → Bytes y x d n
+keep-byte z y x d n low inv r hr j hj = rw (low r hr) (inv r hr j hj)
+
+pub start8 : (s : Registers) (x : File) (d : ℕ) → Bytes (calc (A.clear 0 8) s).vector x d 0
+start8 s x d =
+    let z = (calc (A.clear 0 8) s).vector in
+    tab8 (byte-at z x d 0) (zeros z x d 0 (zeroed (s.vector 0)))
+      (zeros z x d 1 (zeroed (s.vector 1))) (zeros z x d 2 (zeroed (s.vector 2)))
+      (zeros z x d 3 (zeroed (s.vector 3))) (zeros z x d 4 (zeroed (s.vector 4)))
+      (zeros z x d 5 (zeroed (s.vector 5))) (zeros z x d 6 (zeroed (s.vector 6)))
+      (zeros z x d 7 (zeroed (s.vector 7)))
+
+pub start4 : (s : Registers) (x : File) (d : ℕ)
+    → let z = (calc (A.clear 8 4) s).vector in Same s.vector z × Nibs z x d 0
+start4 s x d =
+    let z = (calc (A.clear 8 4) s).vector in
+    (tab8 (λ r. z r ≡ s.vector r) refl refl refl refl refl refl refl refl,
+      tab4 (nib-at z x d 0) (zeros4 z x d 0 (zeroed (s.vector 8)))
+        (zeros4 z x d 1 (zeroed (s.vector 9))) (zeros4 z x d 2 (zeroed (s.vector 10)))
+        (zeros4 z x d 3 (zeroed (s.vector 11))))
+
+pub start2 : (s : Registers) (x : File) (d : ℕ)
+    → let z = (calc (A.clear 12 2) s).vector in Lower s.vector z × Pairs z x d 0
+start2 s x d =
+    let z = (calc (A.clear 12 2) s).vector in
+    ((tab8 (λ r. z r ≡ s.vector r) refl refl refl refl refl refl refl refl,
+        tab4 (λ r. z (8 + r) ≡ s.vector (8 + r)) refl refl refl refl),
+      tab2 (pair-at z x d 0) (zeros2 z x d 0 (zeroed (s.vector 12)))
+        (zeros2 z x d 1 (zeroed (s.vector 13))))
+
+abbrev vector-add : Code
+vector-add = [ wide (vpsrl size64 15 14 1), wide (vand size8 14 14 (vreg 26)),
+    wide (vand size8 15 15 (vreg 26)), wide (vpadd size8 12 12 (vreg 14)),
+    wide (vpadd size8 13 13 (vreg 15)) ]
+
+pub one : (j : Job) (m : Memory) (b : Table j m) (s : Registers) (d i start n : ℕ)
+    → Here b d s
+    → d + i < b.end
+    → d + i ≡ start + n
+    → n < 3
+    → Masks s.vector
+    → Pairs s.vector b.x start n
+    → (t : Registers) × Path j (A.one i) s m t m
+      × Frame s t
+      × Lower s.vector t.vector
+      × Pairs t.vector b.x start (n + 1)
+one j m b s d i start n pos fits idx small masks inv =
+    let got = fetch j m b d i 14 s pos fits in
+    let a = got.0 in
+    let t = calc vector-add a in
+    let z = s.vector in
+    let y = t.vector in
+    let same = got.3 in
+    let lo : Lower z y =
+      (tab8 (λ r. y r ≡ z r) (rw same) (rw same) (rw same) (rw same) (rw same) (rw same) (rw same)
+          (rw same),
+        tab4 (λ r. y (8 + r) ≡ z (8 + r)) (rw same) (rw same) (rw same) (rw same)) in
+    (t,
+      λ rest k.
+        got.1 (vector-add ++ rest)
+          (pure-run j vector-add a m (tt, (tt, (tt, (tt, (tt, tt))))) rest k),
+      (got.2, (rw same, rw same, rw same, rw same, rw same, rw same)), lo,
+      tab2 (pair-at y b.x start (n + 1))
+        (push z y b.x start n 0 small omega (inv 0 omega) (rw (same, idx, masks.0)))
+        (push z y b.x start n 1 small omega (inv 1 omega) (rw (same, idx, masks.0))))
+
+pub combine : (s : Registers) (x : File) (d n k : ℕ)
+    → n + k ≤ 15
+    → k ≤ 3
+    → Masks s.vector
+    → Nibs s.vector x d n
+    → Pairs s.vector x (d + n) k
+    → let y = (calc A.pairs s).vector in Same s.vector y × Nibs y x d (n + k)
+combine s x d n k hn hk masks nib pairs =
+    let y = (calc A.pairs s).vector in
+    (tab8 (λ r. y r ≡ s.vector r) refl refl refl refl refl refl refl refl,
+      tab4 (nib-at y x d (n + k))
+        (join-pair s.vector y x d n k 0 hn hk omega (nib 0 omega) pairs (rw masks.1))
+        (join-pair s.vector y x d n k 1 hn hk omega (nib 1 omega) pairs (rw masks.1))
+        (join-pair s.vector y x d n k 2 hn hk omega (nib 2 omega) pairs (rw masks.1))
+        (join-pair s.vector y x d n k 3 hn hk omega (nib 3 omega) pairs (rw masks.1)))
+
+pub deposit : (s : Registers) (x : File) (d n k : ℕ)
+    → n + k ≤ 255
+    → k ≤ 15
+    → Masks s.vector
+    → Bytes s.vector x d n
+    → Nibs s.vector x (d + n) k
+    → Bytes (calc A.nibbles s).vector x d (n + k)
+deposit s x d n k hn hk masks totals nib =
+    let y = (calc A.nibbles s).vector in
+    tab8 (byte-at y x d (n + k))
+      (join-nib s.vector y x d n k 0 hn hk omega (totals 0 omega) nib (rw masks.2))
+      (join-nib s.vector y x d n k 1 hn hk omega (totals 1 omega) nib (rw masks.2))
+      (join-nib s.vector y x d n k 2 hn hk omega (totals 2 omega) nib (rw masks.2))
+      (join-nib s.vector y x d n k 3 hn hk omega (totals 3 omega) nib (rw masks.2))
+      (join-nib s.vector y x d n k 4 hn hk omega (totals 4 omega) nib (rw masks.2))
+      (join-nib s.vector y x d n k 5 hn hk omega (totals 5 omega) nib (rw masks.2))
+      (join-nib s.vector y x d n k 6 hn hk omega (totals 6 omega) nib (rw masks.2))
+      (join-nib s.vector y x d n k 7 hn hk omega (totals 7 omega) nib (rw masks.2))
+
+pub before-pair : (s : Registers) → pure A.pairs s
+before-pair s = (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt))))))))))
+
+pub before-nib : (s : Registers) → pure A.nibbles s
+before-nib s = (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt,
+    (tt, (tt, (tt, tt))))))))))))))))))))
+
+pub same-link : (a b c : File) → Same a b → Same b c → Same a c
+same-link a b c x y r hr = y r hr ∙ x r hr
+
+pub lower-link : (a b c : File) → Lower a b → Lower b c → Lower a c
+lower-link a b c x y = (same-link a b c x.0 y.0, λ r hr. y.1 r hr ∙ x.1 r hr)
+
+abbrev pub Full : Code → Type 1
+Full p =
+    (j : Job) (m : Memory) (b : Table j m) (s : Registers) (d : ℕ)
+    → Here b d s
+    → d + 15 ≤ b.end
+    → Masks s.vector
+    → (t : Registers) × Path j p s m t m
+      × Frame s t
+      × Same s.vector t.vector
+      × Nibs t.vector b.x d 15
+
+abbrev trio : ℕ → Code
+trio a = A.clear 12 2 ++ A.one a ++ A.one (a + 1) ++ A.one (a + 2) ++ A.pairs
+
+-- Accumulate three inputs from one unrolled group. Neither phase may
+-- disturb the byte counters or broadcast masks.
+three : (j : Job) (m : Memory) (b : Table j m) (s : Registers) (d a : ℕ)
+    → Here b d s
+    → d + 15 ≤ b.end
+    → a + 3 ≤ 15
+    → Masks s.vector
+    → Nibs s.vector b.x d a
+    → (t : Registers) × Path j (trio a) s m t m
+      × Frame s t
+      × Same s.vector t.vector
+      × Nibs t.vector b.x d (a + 3)
+three j m b s d a pos fits room masks inv =
+    let u = calc (A.clear 12 2) s in
+    let init = start2 s b.x (d + a) in
+    let p = one j m b u d a (d + a) 0 pos omega omega omega masks init.1 in
+    let v = p.0 in
+    let q =
+      one j m b v d (a + 1) (d + a) 1 (move b d u v pos p.2.0) omega omega omega
+        (mask-keep u v masks p.2) p.4 in
+    let w = q.0 in
+    let h = link u v w p.2 q.2 in
+    let r =
+      one j m b w d (a + 2) (d + a) 2 (move b d u w pos h.0) omega omega omega
+        (mask-keep u w masks h) q.4 in
+    let y = r.0 in
+    let g = link u w y h r.2 in
+    let t = calc A.pairs y in
+    let z = lower-link s.vector u.vector v.vector init.0 p.3 in
+    let z' = lower-link s.vector v.vector w.vector z q.3 in
+    let lo = lower-link s.vector w.vector y.vector z' r.3 in
+    let end =
+      combine y b.x d a 3 room omega (mask-keep u y masks g)
+        (keep-nib s.vector y.vector b.x d a lo inv) r.4 in
+    let f : Frame s u = (λ r hr. refl, (refl, refl, refl, refl, refl, refl)) in
+    let last : Frame y t = (λ r hr. refl, (refl, refl, refl, refl, refl, refl)) in
+    (t,
+      λ rest k.
+        pure-run j (A.clear 12 2) s m (tt, (tt, tt))
+          (A.one a ++ A.one (a + 1) ++ A.one (a + 2) ++ A.pairs ++ rest)
+          (p.1 (A.one (a + 1) ++ A.one (a + 2) ++ A.pairs ++ rest) (
+            q.1 (A.one (a + 2) ++ A.pairs ++ rest)
+              (r.1 (A.pairs ++ rest) (pure-run j A.pairs y m (before-pair y) rest k)))),
+      link s y t (link s u y f g) last, same-link s.vector y.vector t.vector lo.0 end.0, end.1)
+
+pub packed : Full A.fifteen
+packed j m b s d pos fits masks =
+    let a = calc (A.clear 8 4) s in
+    let init = start4 s b.x d in
+    let g0 : Frame s a = (λ r hr. refl, (refl, refl, refl, refl, refl, refl)) in
+    let l0 = init.0 in
+    let s0 = a in
+    let p0 =
+      three j m b s0 d 0 (move b d s s0 pos g0.0) fits omega (mask-keep s s0 masks g0) init.1 in
+    let s1 = p0.0 in
+    let g1 = link s s0 s1 g0 p0.2 in
+    let l1 = same-link s.vector s0.vector s1.vector l0 p0.3 in
+    let p1 =
+      three j m b s1 d 3 (move b d s s1 pos g1.0) fits omega (mask-keep s s1 masks g1) p0.4 in
+    let s2 = p1.0 in
+    let g2 = link s s1 s2 g1 p1.2 in
+    let l2 = same-link s.vector s1.vector s2.vector l1 p1.3 in
+    let p2 =
+      three j m b s2 d 6 (move b d s s2 pos g2.0) fits omega (mask-keep s s2 masks g2) p1.4 in
+    let s3 = p2.0 in
+    let g3 = link s s2 s3 g2 p2.2 in
+    let l3 = same-link s.vector s2.vector s3.vector l2 p2.3 in
+    let p3 =
+      three j m b s3 d 9 (move b d s s3 pos g3.0) fits omega (mask-keep s s3 masks g3) p2.4 in
+    let s4 = p3.0 in
+    let g4 = link s s3 s4 g3 p3.2 in
+    let l4 = same-link s.vector s3.vector s4.vector l3 p3.3 in
+    let p4 =
+      three j m b s4 d 12 (move b d s s4 pos g4.0) fits omega (mask-keep s s4 masks g4) p3.4 in
+    let s5 = p4.0 in
+    let g5 = link s s4 s5 g4 p4.2 in
+    let l5 = same-link s.vector s4.vector s5.vector l4 p4.3 in
+    (s5,
+      λ rest k.
+        pure-run j (A.clear 8 4) s m (tt, (tt, (tt, (tt, tt))))
+          (trio 0 ++ trio 3 ++ trio 6 ++ trio 9 ++ trio 12 ++ rest)
+          (p0.1 (trio 3 ++ trio 6 ++ trio 9 ++ trio 12 ++ rest) (
+            p1.1 (trio 6 ++ trio 9 ++ trio 12 ++ rest)
+              (p2.1 (trio 9 ++ trio 12 ++ rest) (p3.1 (trio 12 ++ rest) (p4.1 rest k))))),
+      g5, l5, p4.4)

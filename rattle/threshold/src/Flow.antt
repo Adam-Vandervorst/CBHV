@@ -1,0 +1,134 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Machine use Instruction, Memory, Rights, Runs, Takes, perform, performs, read
+from RattleAssembly.Notation use r10, r9, rax
+from RattleAssembly.Operations use step_of
+from RattleAssembly.State use Register, Registers, Step, done, number, set_general, set_vector
+use Threshold.Assembly as A
+from Threshold.Assembly use Code
+from Threshold.Lanes use File
+from Threshold.Model use High, Masks, high-chain, high-same
+from std.List use [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub record Job : Type 1 where
+  pub code : Code
+  pub rights : Rights
+  pub Post : Registers → Memory → Type 0
+
+abbrev pub Go : Job → Code → Registers → Memory → Type 0
+Go j = Runs j.code j.rights j.Post
+
+abbrev pub Path : Job → Code → Registers → Memory → Registers → Memory → Type 0
+Path j p s m t n = (rest : Code) → Go j rest t n → Go j (p ++ rest) s m
+
+pub chain :
+    (j : Job) (p q : Code) (s : Registers) (m : Memory) (t : Registers) (n : Memory) (u : Registers)
+    (v : Memory)
+    → Path j p s m t n
+    → Path j q t n u v
+    → Path j (p ++ q) s m u v
+chain j p q s m t n u v a b rest k = rw (append_assoc p q rest) (a (q ++ rest) (b rest k))
+
+abbrev trace : Step → Registers → Registers
+trace (done s) _ = s
+trace _ s = s
+
+abbrev ok-step : Step → Type 0
+ok-step (done _) = Unit
+ok-step _ = ⊥
+
+abbrev pub step : Instruction → Registers → Registers
+step (perform op) s = trace (step_of op s) s
+step _ s = s
+
+abbrev pub calc : Code → Registers → Registers
+calc [] s = s
+calc (h ∷ t) s = calc t (step h s)
+
+abbrev pub pure : Code → Registers → Type 0
+pure [] s = Unit
+pure (perform op ∷ t) s = ok-step (step_of op s) × pure t (trace (step_of op s) s)
+pure (_ ∷ _) _ = ⊥
+
+takes : (rights : Rights) (x : Step) (s : Registers) (m : Memory)
+    → ok-step x
+    → Takes rights x m (trace x s) m
+takes _ (done _) _ _ _ = (refl, refl)
+takes _ _ _ _ never = absurd never
+
+pub pure-run :
+    (j : Job) (p : Code) (s : Registers) (m : Memory) → pure p s → Path j p s m (calc p s) m
+pure-run j [] s m ok rest k = k
+pure-run j (perform op ∷ t) s m ok rest k =
+    performs (trace (step_of op s) s) m (takes j.rights (step_of op s) s m ok.0)
+      (pure-run j t (trace (step_of op s) s) m ok.1 rest k)
+pure-run _ (_ ∷ _) _ _ never _ _ = absurd never
+
+abbrev pub Limit : ℕ
+Limit = 2 ^ 64
+
+pub record Table (j : Job) (m : Memory) : Type 0 where
+  pub base : ℕ
+  pub off : ℕ
+  pub end : ℕ
+  pub x : File
+  pub fits : base + 8 * end ≤ Limit
+  pub entry : (a : ℕ)
+      → a < end
+      → let p = read (base + 8 * a) 8 m in
+        ((k : ℕ) → k < 8 → j.rights.Reads (base + 8 * a + k))
+        × (p + off + 64 ≤ Limit)
+        × ((k : ℕ) → k < 64 → j.rights.Reads (p + off + k))
+        × (read (p + off) 64 m ≡ x a)
+
+abbrev pub Here : {j : Job} {m : Memory} → Table j m → ℕ → Registers → Type 0
+Here b d s = (s.general r10 ≡ (b.base + 8 * d) % Limit) × (s.general r9 ≡ b.off)
+
+abbrev pub Hold : Registers → Registers → Type 0
+Hold s t = (r : Register) → 1 ≤ number r → t.general r ≡ s.general r
+
+abbrev pub Frame : Registers → Registers → Type 0
+Frame s t = Hold s t × High t.vector s.vector
+
+pub reflex : (s : Registers) → Frame s s
+reflex s = (λ r hr. refl, high-same s.vector)
+
+pub link : (s t u : Registers) → Frame s t → Frame t u → Frame s u
+link s t u a b = (λ r hr. b.0 r hr ∙ a.0 r hr, high-chain u.vector t.vector s.vector b.1 a.1)
+
+pub move : {j : Job} {m : Memory} (b : Table j m) (d : ℕ) (s t : Registers)
+    → Here b d s
+    → Hold s t
+    → Here b d t
+move b d s t pos h = (h r10 omega ∙ pos.0, h r9 omega ∙ pos.1)
+
+pub mask-keep : (s t : Registers) → Masks s.vector → Frame s t → Masks t.vector
+mask-keep s t h f = (f.1.0 ∙ h.0, f.1.1 ∙ h.1, f.1.2 ∙ h.2)
+
+abbrev pub stable : Registers → Registers → Type 0
+stable s t =
+    (r : Register) → 1 ≤ number r → ((number r < 10) ⊎ (11 < number r)) → t.general r ≡ s.general r
+
+abbrev pub held : Registers → Registers → Type 0
+held s t = stable s t × High t.vector s.vector
+
+pub fetch : (j : Job) (m : Memory) (b : Table j m) (d i r : ℕ) (s : Registers)
+    → Here b d s
+    → d + i < b.end
+    → (t : Registers) × Path j (A.fetch i r) s m t m
+      × Hold s t
+      × (t.vector ≡ (set_vector r (b.x (d + i)) s).vector)
+fetch j m b d i r s pos fits =
+    let entry = b.entry (d + i) fits in
+    let a = b.base + 8 * (d + i) in
+    let p = read a 8 m in
+    let addr : (s.general r10 + 0 + 8 * i) % Limit ≡ a = omega (pos.0, b.fits) in
+    let src : (p + s.general r9 * 1 + 0) % Limit ≡ p + b.off = omega (pos.1, entry.1) in
+    let w = set_general rax p s in
+    let t = set_vector r (b.x (d + i)) w in
+    (t,
+      λ rest k.
+        performs w m (rw addr entry.0, (rw addr, refl))
+          (performs t m (rw src entry.2, (rw (src, entry.3), refl)) k),
+      λ r hr. grind_qf, refl)

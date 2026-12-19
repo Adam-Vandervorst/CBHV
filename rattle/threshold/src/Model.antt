@@ -1,0 +1,241 @@
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Notation use size32, size64, size8
+from RattleAssembly.Proofs.Lanes use lane-lt
+from Threshold.Assembly use mask1, mask2, mask4
+from Threshold.Control use span, span-bound, split
+from Threshold.Lanes use
+    File, band, band-byte, byte, byte-shift, lane-bit, lane-zero, mask1-byte, mask2-byte,
+    mask4-byte, plus, plus-byte, rep, shr
+from Threshold.Packing use high, low, pack, shift1, shift2, shift4, stripe-value, vote
+from Threshold.Tables use val
+from native.Bits use bit_and-two-pow-sub-one, test_bit
+from native.Bool use eqb, ltb
+from native.Nat use div-one
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub tab2 : (p : ℕ → Type 0) → p 0 → p 1 → (i : ℕ) → i < 2 → p i
+tab2 p h0 h1 zero hi = h0
+tab2 p h0 h1 (suc zero) hi = h1
+tab2 p h0 h1 (suc (suc k)) hi = absurd omega
+
+pub tab4 : (p : ℕ → Type 0) → p 0 → p 1 → p 2 → p 3 → (i : ℕ) → i < 4 → p i
+tab4 p h0 h1 h2 h3 zero hi = h0
+tab4 p h0 h1 h2 h3 (suc zero) hi = h1
+tab4 p h0 h1 h2 h3 (suc (suc zero)) hi = h2
+tab4 p h0 h1 h2 h3 (suc (suc (suc zero))) hi = h3
+tab4 p h0 h1 h2 h3 (suc (suc (suc (suc k)))) hi = absurd omega
+
+pub tab8 : (p : ℕ → Type 0) → p 0 → p 1 → p 2 → p 3 → p 4 → p 5 → p 6 → p 7 → (i : ℕ) → i < 8 → p i
+tab8 p h0 h1 h2 h3 h4 h5 h6 h7 zero hi = h0
+tab8 p h0 h1 h2 h3 h4 h5 h6 h7 (suc zero) hi = h1
+tab8 p h0 h1 h2 h3 h4 h5 h6 h7 (suc (suc zero)) hi = h2
+tab8 p h0 h1 h2 h3 h4 h5 h6 h7 (suc (suc (suc zero))) hi = h3
+tab8 p h0 h1 h2 h3 h4 h5 h6 h7 (suc (suc (suc (suc zero)))) hi = h4
+tab8 p h0 h1 h2 h3 h4 h5 h6 h7 (suc (suc (suc (suc (suc zero))))) hi = h5
+tab8 p h0 h1 h2 h3 h4 h5 h6 h7 (suc (suc (suc (suc (suc (suc zero)))))) hi = h6
+tab8 p h0 h1 h2 h3 h4 h5 h6 h7 (suc (suc (suc (suc (suc (suc (suc zero))))))) hi = h7
+tab8 p h0 h1 h2 h3 h4 h5 h6 h7 (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) hi = absurd omega
+
+-- Input vectors are indexed in pointer-table order. Chunk offsets are
+-- fixed throughout a call to the group loop.
+unfoldable pub tally : File → (d n i : ℕ) → ℕ
+tally x d n i = span (λ k. test_bit (x k) i) d n
+
+pub bounded : (x : File) (d n i : ℕ) → tally x d n i ≤ n
+unfolding tally
+bounded x d n i = span-bound (λ j. test_bit (x j) i) d n
+
+pub cut : (x : File) (d n k i : ℕ) → tally x d (n + k) i ≡ tally x d n i + tally x (d + n) k i
+unfolding tally
+cut x d n k i = split (λ j. test_bit (x j) i) d n k
+
+pub empty : (x : File) (d i : ℕ) → tally x d 0 i ≡ 0
+unfolding tally
+empty x d i = refl
+
+pub next-vote :
+    (x : File) (d n i : ℕ) → tally x d (n + 1) i ≡ tally x d n i + val (test_bit (x (d + n)) i)
+unfolding tally
+next-vote x d n i = let eq : n + 1 ≡ suc n = omega in rw eq
+
+abbrev pub tag : (z : File) (r : ℕ) → ℕ
+tag z r = z r
+
+abbrev pub Masks : File → Type 0
+Masks z = (z 26 ≡ rep size32 mask1) × (z 27 ≡ rep size32 mask2) × (z 28 ≡ rep size32 mask4)
+
+abbrev pub High : File → File → Type 0
+High z y =
+    (z 26 ≡ y 26) × (z 27 ≡ y 27) × (z 28 ≡ y 28) × (z 29 ≡ y 29) × (z 30 ≡ y 30) × (z 31 ≡ y 31)
+
+pub high-same : (z : File) → High z z
+high-same z = (refl, refl, refl, refl, refl, refl)
+
+pub high-chain : (z y t : File) → High z y → High y t → High z t
+high-chain z y t a b = (a.0 ∙ b.0, a.1 ∙ b.1, a.2 ∙ b.2, a.3 ∙ b.3, a.4 ∙ b.4, a.5 ∙ b.5)
+
+abbrev pub byte-at : File → File → ℕ → ℕ → ℕ → Type 0
+byte-at z x d n r = (j : ℕ) → j < 64 → byte j (z r) ≡ tally x d n (8 * j + r)
+
+abbrev pub nib-at : File → File → ℕ → ℕ → ℕ → Type 0
+nib-at z x d n r =
+    (j : ℕ)
+    → j < 64
+    → byte j (z (8 + r)) ≡ tally x d n (8 * j + r) + 16 * tally x d n (8 * j + r + 4)
+
+abbrev pub pair-at : File → File → ℕ → ℕ → ℕ → Type 0
+pair-at z x d n r =
+    (j : ℕ)
+    → j < 64
+    → let v = tally x d n in
+      let i = 8 * j + r in byte j (z (12 + r)) ≡ pack (v i) (v (i + 2)) (v (i + 4)) (v (i + 6))
+
+abbrev pub Bytes : File → File → ℕ → ℕ → Type 0
+Bytes z x d n = (r : ℕ) → r < 8 → byte-at z x d n r
+
+abbrev pub Nibs : File → File → ℕ → ℕ → Type 0
+Nibs z x d n = (r : ℕ) → r < 4 → nib-at z x d n r
+
+abbrev pub Pairs : File → File → ℕ → ℕ → Type 0
+Pairs z x d n = (r : ℕ) → r < 2 → pair-at z x d n r
+
+pub zeros : (z x : File) (d r : ℕ) → z r ≡ 0 → byte-at z x d 0 r
+zeros z x d r eq j hj = rw (eq, lane-zero, empty)
+
+pub zeros4 : (z x : File) (d r : ℕ) → z (8 + r) ≡ 0 → nib-at z x d 0 r
+zeros4 z x d r eq j hj = rw (eq, lane-zero, empty, empty)
+
+pub zeros2 : (z x : File) (d r : ℕ) → z (12 + r) ≡ 0 → pair-at z x d 0 r
+zeros2 z x d r eq j hj = rw (eq, lane-zero, empty, empty, empty, empty)
+
+vote-val : (v j r : ℕ) → r < 8 → vote (byte j v) r ≡ val (test_bit v (8 * j + r))
+vote-val v j r hr =
+    let eq : (b : ℕ) → vote b r ≡ val (test_bit b r) = λ b. unfold test_bit in grind_qf in
+    eq (byte j v) ∙ rw (lane-bit size8 v j r hr)
+
+single : (x r j : ℕ)
+    → r < 2
+    → j < 64
+    → let y = cond (eqb r 0) x (shr size64 x 1) in
+      byte j (band y (rep size32 mask1)) ≡ bit_and (byte j x / 2 ^ r) 0x55
+single x r j hr hj =
+    tab2
+      (λ a.
+        byte j (band (cond (eqb a 0) x (shr size64 x 1)) (rep size32 mask1))
+        ≡ bit_and (byte j x / 2 ^ a) 0x55)
+      (rw (band-byte _ _ j hj, mask1-byte j hj, div-one))
+      (rw (band-byte _ _ j hj, mask1-byte j hj, byte-shift x j 1 85 hj shift1)) r hr
+
+pub push : (z y x : File) (d n r : ℕ)
+    → n < 3
+    → r < 2
+    → pair-at z x d n r
+    → y (12 + r)
+      ≡ plus size8
+          (z (12 + r))
+          (band (cond (eqb r 0) (x (d + n)) (shr size64 (x (d + n)) 1)) (rep size32 mask1))
+    → pair-at y x d (n + 1) r
+push z y x d n r small hr inv eq j hj =
+    let i = 8 * j + r in
+    let v = x (d + n) in
+    let s = stripe-value (byte j v) r (lane-lt size8 _ _) hr in
+    let a : 8 * j + (r + 2) ≡ i + 2 = omega in
+    let b : 8 * j + (r + 4) ≡ i + 4 = omega in
+    let c : 8 * j + (r + 6) ≡ i + 6 = omega in
+    rw (eq, plus-byte _ _ j hj, inv j hj, single v r j hr hj, s, vote-val v j r omega,
+        vote-val v j (r + 2) omega, vote-val v j (r + 4) omega, vote-val v j (r + 6) omega, a, b, c,
+        next-vote x d n i, next-vote x d n (i + 2), next-vote x d n (i + 4),
+        next-vote x d n (i + 6))
+      (omega (bounded x d n i, bounded x d n (i + 2), bounded x d n (i + 4), bounded x d n (i + 6),
+        val-le (test_bit v i), val-le (test_bit v (i + 2)), val-le (test_bit v (i + 4)),
+        val-le (test_bit v (i + 6))))
+  where
+    val-le : (b : Bool) → val b ≤ 1
+    val-le b = grind_qf
+
+abbrev pub spread : (v offset shift m : ℕ) → ℕ
+spread v offset shift m = band (cond (ltb offset shift) v (shr size64 v shift)) (rep size32 m)
+
+pairs-value : (z x : File) (d n r j : ℕ)
+    → n ≤ 3
+    → r < 4
+    → j < 64
+    → Pairs z x d n
+    → byte j (spread (z (12 + r % 2)) r 2 mask2)
+      ≡ tally x d n (8 * j + r) + 16 * tally x d n (8 * j + r + 4)
+pairs-value z x d n r j hn hr hj inv =
+    let a = r % 2 in
+    let i = 8 * j + a in
+    let v = tally x d n in
+    let h0 : v i ≤ 3 = omega (bounded x d n i) in
+    let h1 : v (i + 2) ≤ 3 = omega (bounded x d n (i + 2)) in
+    let h2 : v (i + 4) ≤ 3 = omega (bounded x d n (i + 4)) in
+    let h3 : v (i + 6) ≤ 3 = omega (bounded x d n (i + 6)) in
+    let eq = inv a omega j hj in
+    let cases : (r < 2) ⊎ (2 ≤ r) = omega in
+    rw (band-byte _ _ j hj, mask2-byte j hj)
+      (elim cases [
+        | inl first ↦
+            let h : ltb r 2 ≡ true = grind_qf in
+            let ix : 8 * j + r ≡ i = omega in rw (h, eq, ix) (low _ _ _ _ h0 h1 h2 h3)
+        | inr last ↦
+            let h : ltb r 2 ≡ false = grind_qf in
+            let ix : 8 * j + r ≡ i + 2 = omega in
+            let iy : 8 * j + r + 4 ≡ i + 6 = omega in
+            rw (h, byte-shift _ j 2 51 hj shift2, eq, iy, ix) (high _ _ _ _ h0 h1 h2 h3)
+      ])
+
+pub join-pair : (z y x : File) (d n k r : ℕ)
+    → n + k ≤ 15
+    → k ≤ 3
+    → r < 4
+    → nib-at z x d n r
+    → Pairs z x (d + n) k
+    → y (8 + r) ≡ plus size8 (z (8 + r)) (spread (z (12 + r % 2)) r 2 mask2)
+    → nib-at y x d (n + k) r
+join-pair z y x d n k r fits hk hr nib pairs eq j hj =
+    let i = 8 * j + r in
+    rw (eq, plus-byte _ _ j hj, nib j hj, pairs-value z x (d + n) k r j hk hr hj pairs,
+        cut x d n k i, cut x d n k (i + 4))
+      (omega (bounded x d n i, bounded x d n (i + 4), bounded x (d + n) k i,
+        bounded x (d + n) k (i + 4)))
+
+nib-value : (z x : File) (d n r j : ℕ)
+    → n ≤ 15
+    → r < 8
+    → j < 64
+    → Nibs z x d n
+    → byte j (spread (z (8 + r % 4)) r 4 mask4) ≡ tally x d n (8 * j + r)
+nib-value z x d n r j hn hr hj inv =
+    let a = r % 4 in
+    let i = 8 * j + a in
+    let eq = inv a omega j hj in
+    let cases : (r < 4) ⊎ (4 ≤ r) = omega in
+    rw (band-byte _ _ j hj, mask4-byte j hj)
+      (elim cases [
+        | inl first ↦
+            let h : ltb r 4 ≡ true = grind_qf in
+            let ix : 8 * j + r ≡ i = omega in
+            rw (h, eq, ix, bit_and-two-pow-sub-one 4) (omega (bounded x d n i))
+        | inr last ↦
+            let h : ltb r 4 ≡ false = grind_qf in
+            let ix : 8 * j + r ≡ i + 4 = omega in
+            rw (h, byte-shift _ j 4 15 hj shift4, eq, ix, bit_and-two-pow-sub-one 4)
+              (omega (bounded x d n i, bounded x d n (i + 4)))
+      ])
+
+pub join-nib : (z y x : File) (d n k r : ℕ)
+    → n + k ≤ 255
+    → k ≤ 15
+    → r < 8
+    → byte-at z x d n r
+    → Nibs z x (d + n) k
+    → y r ≡ plus size8 (z r) (spread (z (8 + r % 4)) r 4 mask4)
+    → byte-at y x d (n + k) r
+join-nib z y x d n k r fits hk hr totals nib eq j hj =
+    let i = 8 * j + r in
+    rw
+      (eq, plus-byte _ _ j hj, totals j hj, nib-value z x (d + n) k r j hk hr hj nib, cut x d n k i)
+      (omega (bounded x d n i, bounded x (d + n) k i))

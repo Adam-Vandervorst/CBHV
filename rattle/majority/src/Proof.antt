@@ -1,0 +1,77 @@
+from Majority.Grid use Gate, both, either, input, mux, rows
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, of_all_below
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Interpret a single bit. x k is the input bit in consumption order (last vector first).
+abbrev pub Bits : Type 0
+Bits = ℕ → Bool
+
+abbrev pub votes : Bits → ℕ → ℕ
+votes x zero = 0
+votes x (suc k) = votes x k + cond (x k) 1 0
+
+bounded : (x : Bits) (k : ℕ) → votes x k ≤ k
+bounded x zero = omega
+bounded x (suc k) = grind_qf (bounded x k)
+
+abbrev pub put : {A : Type 0} → (ℕ → A) → ℕ → A → ℕ → A
+put d r v a = cond (eqb a r) v (d a)
+
+abbrev pub run : Bits → List Gate → ℕ → Bits → Bits
+run x [] k d = d
+run x (input j ∷ gs) k d = run x gs j d
+run x (both a ∷ gs) k d = run x gs k (put d (suc a) (d a && x k))
+run x (mux a ∷ gs) k d = run x gs k (put d (suc a) (cond (x k) (d a) (d (suc a))))
+run x (either ∷ gs) k d = run x gs k (put d 0 (d 0 || x k))
+
+-- Tag d[a] with the number of inputs it summarizes. A read must see precisely
+-- the previous diagonal. In particular this catches clobbers when scheduling.
+abbrev Tags : Type 0
+Tags = ℕ → ℕ
+
+abbrev check : ℕ → List Gate → ℕ → Tags → Bool
+check h [] k t = eqb (t h) (suc (2 * h))
+check h (input j ∷ gs) k t = check h gs j t
+check h (both a ∷ gs) k t = eqb (suc a) k && eqb (t a) k && check h gs k (put t (suc a) (suc k))
+check h (mux a ∷ gs) k t = eqb (t a) k && eqb (t (suc a)) k && check h gs k (put t (suc a) (suc k))
+check h (either ∷ gs) k t = eqb (t 0) k && check h gs k (put t 0 (suc k))
+
+abbrev Good : Bits → Tags → Bits → Type 0
+Good x t d = (a : ℕ) → d a ≡ ltb a (votes x (t a))
+
+save : (x : Bits) (t : Tags) (d : Bits) (r k : ℕ) (v : Bool)
+    → Good x t d
+    → v ≡ ltb r (votes x k)
+    → Good x (put t r k) (put d r v)
+save x t d r k v inv eq a = grind_qf (inv a)
+
+sound : (x : Bits) (h : ℕ) (gs : List Gate) (k : ℕ) (t : Tags) (d : Bits)
+    → Good x t d
+    → check h gs k t ≡ true
+    → run x gs k d h ≡ ltb h (votes x (suc (2 * h)))
+sound x h [] k t d inv ok = grind_qf (inv h)
+sound x h (input j ∷ gs) k t d inv ok = sound x h gs j t d inv ok
+sound x h (both a ∷ gs) k t d inv ok =
+    sound x h gs k (put t (suc a) (suc k)) (put d (suc a) (d a && x k))
+      (save x t d (suc a) (suc k) (d a && x k) inv (grind_qf (inv a, bounded x k))) grind_qf
+sound x h (mux a ∷ gs) k t d inv ok =
+    let v = cond (x k) (d a) (d (suc a)) in
+    sound x h gs k (put t (suc a) (suc k)) (put d (suc a) v)
+      (save x t d (suc a) (suc k) v inv (grind_qf (inv a, inv (suc a)))) grind_qf
+sound x h (either ∷ gs) k t d inv ok =
+    sound x h gs k (put t 0 (suc k)) (put d 0 (d 0 || x k))
+      (save x t d 0 (suc k) (d 0 || x k) inv (grind_qf (inv 0))) grind_qf
+
+abbrev valid : ℕ → Bool
+valid h = check h (rows h (2 * h)) 0 (put (λ _. 0) 0 1)
+
+abbrev pub grid : Bits → ℕ → Bool
+grid x h = run x (rows h (2 * h)) 0 (put (λ _. false) 0 (x 0)) h
+
+pub majority : (h : ℕ) → h < 10 → (x : Bits) → grid x h ≡ ltb h (votes x (suc (2 * h)))
+majority h bound x =
+    sound x h (rows h (2 * h)) 0 (put (λ _. 0) 0 1) (put (λ _. false) 0 (x 0)) (λ a. grind_qf)
+      (of_all_below 10 valid refl h bound)

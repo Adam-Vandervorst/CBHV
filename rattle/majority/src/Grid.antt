@@ -1,0 +1,25 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use leb
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- After k inputs, d[a] means more than a votes. Starting with d[0] = xs[2*h],
+-- bring in xs[2*h-k] once per anti-diagonal. Write high indices first.
+pub data Gate : Type 0 where
+  input : ℕ → Gate  -- x = xs[2*h-k]
+  both : ℕ → Gate  -- d[a+1] = x AND d[a]
+  mux : ℕ → Gate  -- d[a+1] = x ? d[a] : d[a+1]
+  either : Gate  -- d[0]   = x OR d[0]
+
+abbrev pub middle : (lo width : ℕ) → List Gate
+middle _ zero = []
+middle lo (suc w) = mux (lo + w) ∷ middle lo w
+
+abbrev pub diagonal : (h k : ℕ) → List Gate
+diagonal h k =
+    cond (leb k h) (both (k - 1) ∷ middle 0 (k - 1) ++ [ either ])
+      (middle (k - h - 1) (2 * h - k + 1))
+
+abbrev pub rows : (h k : ℕ) → List Gate
+rows h zero = []
+rows h (suc k) = rows h k ++ (input (suc k) ∷ diagonal h (suc k))

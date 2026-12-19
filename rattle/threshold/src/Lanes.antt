@@ -1,0 +1,217 @@
+from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Notation use size32, size64, size8
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lanes, lane-joined, lane-lane, lane-lt
+from RattleAssembly.Proofs.Masks use has_bit-with_bits
+from RattleAssembly.State use Size, bits, bytes, joined, lane
+from RattleAssembly.Vector use mask, with_bits
+from RattleAssembly.Wide use by_table
+use Threshold.Assembly as A
+from Threshold.Assembly use mask1, mask16, mask2, mask4, mask8
+from Threshold.Tables use join, swap
+from native.Bits use
+    bit_and-le_right, bit_xor_self, test_bit, test_bit-cond, test_bit-div-two-pow,
+    test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-two-pow-sub-one, zero-test_bit
+from native.Bool use eq_of_all_below, eqb, ltb, of_all_below
+from native.Nat use div-div-eq-div-mul, div-le_self, mod-eq_of_lt, zero-div
+from std.Bool use Bool, cond, not, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub File : Type 0
+File = ℕ → ℕ
+
+abbrev pub byte : ℕ → ℕ → ℕ
+byte = lane size8
+
+abbrev pub plus : Size → ℕ → ℕ → ℕ
+plus w x y = joined w (64 / bytes w) λ k. lane w k x + lane w k y
+
+abbrev pub shr : Size → ℕ → ℕ → ℕ
+shr w v n = joined w (64 / bytes w) λ k. lane w k v / 2 ^ n
+
+abbrev pub shl : ℕ → ℕ → ℕ
+shl v n = joined size64 8 λ k. (lane size64 k v * 2 ^ n) % 2 ^ 64
+
+abbrev pub clear : ℕ → ℕ
+clear x = joined size8 64 λ k. bit_xor (byte k x) (byte k x)
+
+abbrev pub band : ℕ → ℕ → ℕ
+band a b = joined size8 64 λ k. bit_and (byte k a) (byte k b)
+
+abbrev pub rep : Size → ℕ → ℕ
+rep w v = joined w (64 / bytes w) λ _. v % 2 ^ bits w
+
+abbrev pub tri : ℕ → ℕ → ℕ → ℕ → ℕ
+tri t a b c =
+    joined size64 8 λ k. by_table size64 t 8 (lane size64 k a) (lane size64 k b) (lane size64 k c)
+
+abbrev pub compared : Size → ℕ → ℕ → ℕ
+compared w a b =
+    let k = with_bits (64 / bytes w) λ i. ltb (lane w i a) (lane w i b) in
+    joined w (64 / bytes w) λ i. mask w (eqb (k / 2 ^ i % 2) 1)
+
+pub zeroed : (v : ℕ) → clear v ≡ 0
+zeroed v =
+    joined-cong size8 64 _ (λ i. lane size8 (0 + i) 0) (λ i hi. bit_xor_self _ ∙ sym (zero-lane _))
+    ∙ joined-lanes size8 0 64 0
+  where
+    zero-lane : (k : ℕ) → lane size8 k 0 ≡ 0
+    zero-lane k = unfold lane in rw zero-div omega
+
+pub lane-bit :
+    (s : Size) (v k i : ℕ) → i < bits s → test_bit (lane s k v) i ≡ test_bit v (bits s * k + i)
+unfolding lane
+lane-bit s v k i hi = rw (test_bit-mod-two-pow, test_bit-div-two-pow) grind_qf
+
+pub joined-bit : (s : Size) (count : ℕ) (f : ℕ → ℕ) (i : ℕ)
+    → i / bits s < count
+    → i % bits s < bits s
+    → bits s * (i / bits s) + i % bits s ≡ i
+    → test_bit (joined s count f) i ≡ test_bit (f (i / bits s)) (i % bits s)
+joined-bit s count f i a b c =
+    let h = lane-bit s (joined s count f) (i / bits s) (i % bits s) b in
+    let ok : ltb (i % bits s) (bits s) ≡ true = grind_qf in
+    sym (rw (lane-joined s _ count f a, test_bit-mod-two-pow, ok, c) at h)
+
+pub rep-bit : (m i : ℕ) → i < 512 → test_bit (rep size32 m) i ≡ test_bit m (i % 32)
+rep-bit m i hi = rw (joined-bit size32 16 _ i omega omega omega, test_bit-mod-two-pow) grind_qf
+
+pub plus-byte : (a b j : ℕ) → j < 64 → byte j (plus size8 a b) ≡ (byte j a + byte j b) % 256
+plus-byte a b j hj = lane-joined size8 j 64 _ hj
+
+pub lane-zero : (j : ℕ) → byte j 0 ≡ 0
+unfolding lane
+lane-zero j = rw zero-div omega
+
+pub band-byte : (a b j : ℕ) → j < 64 → byte j (band a b) ≡ bit_and (byte j a) (byte j b)
+band-byte a b j hj =
+    lane-joined size8 j 64 _ hj
+    ∙ mod-eq_of_lt (omega (bit_and-le_right (byte j a) (byte j b), lane-lt size8 j b))
+
+pub byte-shift : (x j n m : ℕ)
+    → j < 64
+    → ((y : ℕ) → bit_and (y / 2 ^ n % 256) m ≡ bit_and (y % 256 / 2 ^ n) m)
+    → bit_and (byte j (shr size64 x n)) m ≡ bit_and (byte j x / 2 ^ n) m
+byte-shift x j n m hj shift =
+    let k = j / 8 in
+    let i = j % 8 in
+    let idx : 8 * k + i ≡ j = omega in
+    let sub : (v : ℕ) → byte j v ≡ byte i (lane size64 k v) =
+      λ v. sym (lane-lane size8 size64 8 i k v refl omega ∙ ap (λ a. byte a v) idx) in
+    rw (sub (shr size64 x n), sub x, lane-joined size64 k 8 _ omega)
+      (last (lane size64 k x) i (lane-lt size64 k x))
+  where
+    last : (v i : ℕ)
+        → v < 2 ^ 64
+        → bit_and (byte i (v / 2 ^ n % 2 ^ 64)) m ≡ bit_and (byte i v / 2 ^ n) m
+    last v i hv =
+        let small : v / 2 ^ n % 2 ^ 64 ≡ v / 2 ^ n = mod-eq_of_lt (omega (div-le_self v (2 ^ n))) in
+        let same : 2 ^ n * 2 ^ (8 * i) ≡ 2 ^ (8 * i) * 2 ^ n = omega in
+        unfold lane in rw (small, div-div-eq-div-mul, same, ← div-div-eq-div-mul) (shift _)
+
+pub mask1-byte : (j : ℕ) → j < 64 → byte j (rep size32 mask1) ≡ 85
+unfolding joined lane
+mask1-byte = eq_of_all_below 64 (λ j. byte j (rep size32 mask1)) (λ _. 85) refl
+
+pub mask2-byte : (j : ℕ) → j < 64 → byte j (rep size32 mask2) ≡ 51
+unfolding joined lane
+mask2-byte = eq_of_all_below 64 (λ j. byte j (rep size32 mask2)) (λ _. 51) refl
+
+pub mask4-byte : (j : ℕ) → j < 64 → byte j (rep size32 mask4) ≡ 15
+unfolding joined lane
+mask4-byte = eq_of_all_below 64 (λ j. byte j (rep size32 mask4)) (λ _. 15) refl
+
+pub tri-bit : (a b m i : ℕ)
+    → i < 512
+    → test_bit (tri A.join_table a b (rep size32 m)) i
+      ≡ cond (test_bit m (i % 32)) (test_bit a i) (test_bit b i)
+tri-bit a b m i hi =
+    let idx : 64 * (i / 64) + i % 64 ≡ i = omega in
+    rw (joined-bit size64 8 _ i omega omega idx,
+      join _ _ _ _ (lane-lt size64 _ _) (lane-lt size64 _ _) (lane-lt size64 _ _) omega,
+      lane-bit size64 a _ _ omega, lane-bit size64 b _ _ omega,
+      lane-bit size64 (rep size32 m) _ _ omega, idx, rep-bit m i hi)
+
+pub swapped-bit : (a b m i : ℕ)
+    → i < 512
+    → test_bit (tri A.swap_table a b (rep size32 m)) i
+      ≡ cond (test_bit m (i % 32)) (test_bit b i) (test_bit a i)
+swapped-bit a b m i hi =
+    let idx : 64 * (i / 64) + i % 64 ≡ i = omega in
+    rw (joined-bit size64 8 _ i omega omega idx,
+      swap _ _ _ _ (lane-lt size64 _ _) (lane-lt size64 _ _) (lane-lt size64 _ _) omega,
+      lane-bit size64 a _ _ omega, lane-bit size64 b _ _ omega,
+      lane-bit size64 (rep size32 m) _ _ omega, idx, rep-bit m i hi)
+
+pub compare-bit : (w : Size) (t v i : ℕ)
+    → i / bits w < 64 / bytes w
+    → i % bits w < bits w
+    → bits w * (i / bits w) + i % bits w ≡ i
+    → t < 2 ^ bits w
+    → test_bit (compared w (rep w t) v) i ≡ ltb t (lane w (i / bits w) v)
+compare-bit w t v i hk hi eq ht =
+    let k = i / bits w in
+    let f : ℕ → Bool = λ j. ltb (lane w j (rep w t)) (lane w j v) in
+    let same : lane w k (rep w t) ≡ t =
+      rw (lane-joined w k _ _ hk, mod-eq_of_lt ht, mod-eq_of_lt ht) in
+    rw (joined-bit w _ _ i hk hi eq, has_bit-with_bits _ f k hk, same, test_bit-cond,
+        test_bit-two-pow-sub-one, zero-test_bit)
+      grind_qf
+
+pub select1 : (i : ℕ) → test_bit mask1 (i % 32) ≡ ltb (i % 2) 1
+unfolding test_bit
+select1 i =
+    let eq : i % 32 % 2 ≡ i % 2 = omega in
+    let h =
+      of_all_below 32 (λ k. cond (test_bit mask1 k) (ltb (k % 2) 1) (not (ltb (k % 2) 1))) refl
+        (i % 32) omega in
+    grind_qf (rw eq at h)
+
+pub select2 : (i : ℕ) → test_bit mask2 (i % 32) ≡ ltb (i % 4) 2
+unfolding test_bit
+select2 i =
+    let eq : i % 32 % 4 ≡ i % 4 = omega in
+    let h =
+      of_all_below 32 (λ k. cond (test_bit mask2 k) (ltb (k % 4) 2) (not (ltb (k % 4) 2))) refl
+        (i % 32) omega in
+    grind_qf (rw eq at h)
+
+pub select4 : (i : ℕ) → test_bit mask4 (i % 32) ≡ ltb (i % 8) 4
+unfolding test_bit
+select4 i =
+    let eq : i % 32 % 8 ≡ i % 8 = omega in
+    let h =
+      of_all_below 32 (λ k. cond (test_bit mask4 k) (ltb (k % 8) 4) (not (ltb (k % 8) 4))) refl
+        (i % 32) omega in
+    grind_qf (rw eq at h)
+
+pub select8 : (i : ℕ) → test_bit mask8 (i % 32) ≡ ltb (i % 16) 8
+unfolding test_bit
+select8 i =
+    let eq : i % 32 % 16 ≡ i % 16 = omega in
+    let h =
+      of_all_below 32 (λ k. cond (test_bit mask8 k) (ltb (k % 16) 8) (not (ltb (k % 16) 8))) refl
+        (i % 32) omega in
+    grind_qf (rw eq at h)
+
+pub select16 : (i : ℕ) → test_bit mask16 (i % 32) ≡ ltb (i % 32) 16
+unfolding test_bit
+select16 i =
+    let eq : i % 32 % 32 ≡ i % 32 = omega in
+    let h =
+      of_all_below 32 (λ k. cond (test_bit mask16 k) (ltb (k % 32) 16) (not (ltb (k % 32) 16))) refl
+        (i % 32) omega in
+    grind_qf (rw eq at h)
+
+pub shift-l : (x n i : ℕ) → i < 512 → n ≤ i % 64 → test_bit (shl x n) i ≡ test_bit x (i - n)
+shift-l x n i hi hn =
+    let idx : 64 * (i / 64) + (i % 64 - n) ≡ i - n = omega in
+    rw (joined-bit size64 8 _ i omega omega omega, test_bit-mod-two-pow, test_bit-mul-two-pow,
+        lane-bit size64 x _ _ omega, idx)
+      grind_qf
+
+pub shift-r :
+    (x n i : ℕ) → i < 512 → i % 64 + n < 64 → test_bit (shr size64 x n) i ≡ test_bit x (i + n)
+shift-r x n i hi hn =
+    let idx : 64 * (i / 64) + (n + i % 64) ≡ i + n = omega in
+    rw (joined-bit size64 8 _ i omega omega omega, test_bit-div-two-pow,
+      lane-bit size64 x _ _ omega, idx)

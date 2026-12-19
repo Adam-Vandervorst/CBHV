@@ -1,0 +1,79 @@
+use core::simd::prelude::*;
+
+// One 512-bit column of 2*h+1 hypervectors. One anti-diagonal fits in 10 vectors.
+// After k+1 inputs, d[a] means "more than a votes" for the cells still needed.
+fn logic_majority(xs: &[u64x8; 19], h: usize) -> u64x8
+    requires { h ≤ 9 }
+{
+    let mut d = [xs[2 * h]; 10];
+    let mut k = 1;
+    while k <= 2 * h {
+        let x = xs[2 * h - k];
+        let mut a = h;
+        let mut low = 1;
+        if k <= h {
+            d[k] = d[k - 1] & x;
+            a = k - 1;
+        } else {
+            low = k - h;
+        }
+        while a >= low {
+            d[a] = (x & d[a - 1]) | (!x & d[a]);
+            a -= 1;
+        }
+        if k <= h {
+            d[0] = d[0] | x;
+        }
+        k += 1;
+    }
+    d[h]
+}
+
+// Pack 512 different assignments per call, compare to an independent vote count.
+fn main() -> u8 {
+    let mut h = 0usize;
+    while h <= 9 {
+        let n = 2 * h + 1;
+        let mut base = 0usize;
+        while base < (1usize << n) {
+            let mut xs = [u64x8::splat(0); 19];
+            let mut expected = [0u64; 8];
+            let mut i = 0usize;
+            while i < n {
+                let mut lanes = [0u64; 8];
+                let mut b = 0usize;
+                while b < 512 {
+                    let v = ((base + b) >> i) & 1;
+                    lanes[b / 64] |= (v as u64) << (b % 64);
+                    b += 1;
+                }
+                xs[i] = u64x8::from_array(lanes);
+                i += 1;
+            }
+            let mut b = 0usize;
+            while b < 512 {
+                let mut votes = 0usize;
+                let mut j = 0usize;
+                while j < n {
+                    votes += ((base + b) >> j) & 1;
+                    j += 1;
+                }
+                if votes > h {
+                    expected[b / 64] |= 1u64 << (b % 64);
+                }
+                b += 1;
+            }
+            let got = logic_majority(&xs, h).to_array();
+            let mut lane = 0usize;
+            while lane < 8 {
+                if got[lane] != expected[lane] {
+                    return n as u8;
+                }
+                lane += 1;
+            }
+            base += 512;
+        }
+        h += 1;
+    }
+    0
+}

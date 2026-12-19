@@ -1,0 +1,84 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleAssembly.State use size64
+from RattleAssembly.Wide use by_table
+from Threshold.Assembly use Op, carry, compress, parity, plan, read
+from Threshold.Tables use carry-bit, sum-bit, val
+from native.Bits use test_bit, test_bit-mod-two-pow
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub Values : Type 0
+Values = ℕ → ℕ
+
+abbrev pub write : Values → ℕ → ℕ → Values
+write d r x i = cond (eqb i r) x (d i)
+
+abbrev pub run : List Op → Values → Values → Values
+run [] x d = d
+run (read i r ∷ ops) x d = run ops x (write d r (x i))
+run (compress a b c ∷ ops) x d =
+    let s = d a + d b + d c in run ops x (write (write d a (s % 2)) b (s / 2))
+
+abbrev pub value : Values → ℕ
+value d = d 8 + 2 * d 9 + 4 * d 10 + 8 * d 11
+
+abbrev pub count15 : Values → ℕ
+count15 x =
+    x 0 + x 1 + x 2 + x 3 + x 4 + x 5 + x 6 + x 7 + x 8 + x 9 + x 10 + x 11 + x 12 + x 13 + x 14
+
+pub exact : (x d : Values) → value (run plan x d) ≡ count15 x
+exact x d = omega
+
+-- Interpret the same plan at one 64-bit lane of each ZMM register.
+abbrev pub lane : List Op → Values → Values → Values
+lane [] x d = d
+lane (read i r ∷ ops) x d = lane ops x (write d r (x i))
+lane (compress a b c ∷ ops) x d =
+    let g : Values = λ i. d i % 2 ^ 64 in
+    let lo = by_table size64 parity 8 (g a) (g b) (g c) in
+    let hi = by_table size64 carry 8 (g b) (g a) (g c) in lane ops x (write (write d a lo) b hi)
+
+abbrev pub project : ℕ → Values → Values
+project i d r = val (test_bit (d r) i)
+
+abbrev Agrees : ℕ → Values → Values → Type 0
+Agrees i d bits = (r : ℕ) → project i d r ≡ bits r
+
+update : (i r v bit : ℕ) (d bits : Values)
+    → Agrees i d bits
+    → val (test_bit v i) ≡ bit
+    → Agrees i (write d r v) (write bits r bit)
+update i r v bit d bits inv eq j = grind_qf (inv j)
+
+preserves : (i : ℕ)
+    → i < 64
+    → (ops : List Op) (x d bits : Values) → Agrees i d bits
+    → Agrees i (lane ops x d) (run ops (project i x) bits)
+preserves i hi [] x d bits inv = inv
+preserves i hi (read j r ∷ ops) x d bits inv =
+    preserves i hi ops x (write d r (x j)) (write bits r (project i x j))
+      (update i r (x j) (project i x j) d bits inv refl)
+preserves i hi (compress a b c ∷ ops) x d bits inv =
+    let g : Values = λ r. d r % 2 ^ 64 in
+    let lo = by_table size64 parity 8 (g a) (g b) (g c) in
+    let high = by_table size64 carry 8 (g b) (g a) (g c) in
+    let s = bits a + bits b + bits c in
+    let projected : (r : ℕ) → val (test_bit (g r) i) ≡ bits r =
+      λ r. rw test_bit-mod-two-pow (grind_qf (inv r)) in
+    let p : val (test_bit lo i) ≡ s % 2 =
+      sum-bit (g a) (g b) (g c) i omega omega omega hi
+      ∙ rw (projected a, projected b, projected c) in
+    let q : val (test_bit high i) ≡ s / 2 =
+      carry-bit (g b) (g a) (g c) i omega omega omega hi
+      ∙ rw (projected a, projected b, projected c) omega in
+    preserves i hi ops x (write (write d a lo) b high) (write (write bits a (s % 2)) b (s / 2)) (
+      update i b high (s / 2) (write d a lo) (write bits a (s % 2))
+        (update i a lo (s % 2) d bits inv p) q)
+
+pub lane-exact :
+    (x d : Values) (i : ℕ) → i < 64 → value (project i (lane plan x d)) ≡ count15 (project i x)
+lane-exact x d i hi =
+    let agree = preserves i hi plan x d (project i d) λ _. refl in
+    rw (agree 8, agree 9, agree 10, agree 11) (exact (project i x) (project i d))

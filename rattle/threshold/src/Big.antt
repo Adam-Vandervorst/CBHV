@@ -1,0 +1,155 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌
+from RattleAssembly.Machine use Memory, branches, passes, performs
+from RattleAssembly.Notation use add, below, cmp, imm, jcc, label, r8, rax, size16, size32
+from RattleAssembly.State use Registers
+use Threshold.Assembly as A
+from Threshold.Assembly use Code
+from Threshold.Bank use
+    address, blank, fits, other, outside, peek, pool-size, positive, put, read-back, rights, slots,
+    total, width
+from Threshold.Blocks use State, blocks
+from Threshold.Contract use Call, Mut, Outside, Solves, Valid, job, n, scratch, threshold
+from Threshold.Flow use Go, Limit, calc, pure-run
+from Threshold.Groups use Full, packed
+from Threshold.Lanes use rep, zeroed
+from Threshold.Transpose use carry-save
+from Threshold.WideLoop use Targets, extent, init, one, two
+from std.Bool use Bool, false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Clear every scratch slot before any add reads it. No assumption on its
+-- initial contents is required.
+abbrev Cleared : Call → Memory → ℕ → Type 0
+Cleared c m i = (a : ℕ) → a < i → peek c m a ≡ 0
+
+clear-slot : (c : Call) (m : Memory) (i : ℕ) → Cleared c m i → Cleared c (put c m i 0) (i + 1)
+clear-slot c m i h a ha =
+    let cases : (a < i) ⊎ (a ≡ i) = omega in
+    elim cases [
+      | inl early ↦ other c m i 0 a (inl early) ∙ h a early
+      | inr same ↦ rw same (read-back c m i 0 omega)
+    ]
+
+room : (l : Bool) → 64 * slots l < Limit
+room true = omega
+room false = omega
+
+zeros-loop : (fuel : ℕ) (c : Call) (l : Bool) (code full : Code) (v : Valid c (width l))
+    → Targets l code full
+    → Full full
+    → (i : ℕ) → i + fuel ≡ slots l
+    → i < slots l
+    → (s : Registers) (m : Memory) → State c l 0 (n c) s
+    → s.general r8 ≡ scratch c
+    → s.general rax ≡ 64 * i
+    → s.vector 0 ≡ 0
+    → Outside c (width l) m
+    → Cleared c m i
+    → Go (job c (width l) code) (one l full) s m
+zeros-loop zero c l code full v labels pack i eq hi s m inv loc off x out h = absurd omega
+zeros-loop (suc f) c l code full v labels pack i eq hi s m inv loc off x out h =
+    let j = job c (width l) code in
+    let addr : (s.general r8 + s.general rax * 1 + 0) % Limit ≡ address c i =
+      omega (fits c l v i hi) in
+    let w : (a : ℕ) → a < 64 → Mut c (width l) (address c i + a) =
+      λ a ha. inr (rights c l i hi a ha) in
+    let mem = put c m i 0 in
+    let post = outside c l m i 0 hi out in
+    let more = clear-slot c m i h in
+    let inc = [ add rax (imm 64), cmp rax (imm (total l)) ] in
+    let a = calc inc s in
+    let next : State c l 0 (n c) a = (λ r hr. grind_qf (inv.0 r hr), inv.1, inv.2, inv.3, inv.4) in
+    let cases : (i + 1 < slots l) ⊎ (i + 1 ≡ slots l) = omega in
+    let cap : total l ≡ 64 * slots l = extent l ∙ pool-size l in
+    let small : 64 * slots l < Limit = omega (room l) in
+    performs s mem (rw addr w, (refl, rw (addr, x)))
+      (pure-run j inc s mem (tt, (tt, tt)) ([ jcc below 1, label 2 ] ++ two l full)
+        (elim cases [
+          | inl again ↦ branches true (ap some grind_qf) (
+              rw labels.first (
+                zeros-loop f c l code full v labels pack (i + 1) omega again a mem next loc omega x
+                  post more))
+          | inr last ↦ branches false (ap some grind_qf) (
+              passes (
+                blocks (suc (n c)) c l code full v labels pack 0 (n c) omega omega a mem next loc
+                  post (blank c l mem (rw last at more))))
+        ]))
+
+ready : (l : Bool) (c : Call) → (calc (init l) c.entry).vector 31 ≡ rep (width l) (threshold c)
+ready true c = refl
+ready false c = refl
+
+big : (l : Bool) (code full : Code) → Targets l code full → Full full → Solves (width l) code
+big l code full labels pack c v =
+    let j = job c (width l) code in
+    let s = calc (init l) c.entry in
+    let inv : State c l 0 (n c) s = (λ r hr. grind_qf only hr, refl,
+      ((refl, refl, refl), refl, refl, ready l c), omega v.baseFits, refl) in
+    let run : Go j (init l ++ (label 1 ∷ one l full)) c.entry c.initial =
+      pure-run j (init l) c.entry c.initial
+        (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt)))))))))))))
+        (label 1 ∷ one l full)
+        (passes (
+          zeros-loop (slots l) c l code full v labels pack 0 omega (omega (positive l, pool-size l))
+            s c.initial inv refl refl (zeroed (c.entry.vector 0)) (λ a other. refl)
+            λ a ha. absurd omega)) in
+    rw (sym labels.shape) at run
+
+pub packed-16 : Solves size16 (A.big false A.fifteen)
+packed-16 =
+    big false (A.big false A.fifteen) A.fifteen
+      (record {
+        shape = refl;
+        first = refl;
+        blocks = refl;
+        chunks = refl;
+        inside = record { l4 = refl; l5 = refl; l6 = refl; l7 = refl; l8 = refl; l9 = refl };
+        done = refl;
+        output = refl;
+      })
+      packed
+
+pub packed-32 : Solves size32 (A.big true A.fifteen)
+packed-32 =
+    big true (A.big true A.fifteen) A.fifteen
+      (record {
+        shape = refl;
+        first = refl;
+        blocks = refl;
+        chunks = refl;
+        inside = record { l4 = refl; l5 = refl; l6 = refl; l7 = refl; l8 = refl; l9 = refl };
+        done = refl;
+        output = refl;
+      })
+      packed
+
+pub carry-16 : Solves size16 (A.big false A.fast15)
+carry-16 =
+    big false (A.big false A.fast15) A.fast15
+      (record {
+        shape = refl;
+        first = refl;
+        blocks = refl;
+        chunks = refl;
+        inside = record { l4 = refl; l5 = refl; l6 = refl; l7 = refl; l8 = refl; l9 = refl };
+        done = refl;
+        output = refl;
+      })
+      carry-save
+
+pub carry-32 : Solves size32 (A.big true A.fast15)
+carry-32 =
+    big true (A.big true A.fast15) A.fast15
+      (record {
+        shape = refl;
+        first = refl;
+        blocks = refl;
+        chunks = refl;
+        inside = record { l4 = refl; l5 = refl; l6 = refl; l7 = refl; l8 = refl; l9 = refl };
+        done = refl;
+        output = refl;
+      })
+      carry-save

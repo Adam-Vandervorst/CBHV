@@ -1,0 +1,224 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from RattleAssembly.Encoding use assemble
+from RattleAssembly.Notation use
+    Instruction, above, add, at, below, below_or_equal, cmov, cmp, equal, imm, indexed, jcc, jmp,
+    label, mem, mov, r10, r11, r8, r9, rax, rcx, rdi, rdx, reg, ret, rsi, size16, size32, size64,
+    size8, sub, vaddress, vand, vmov, vpadd, vpsll, vpsrl, vreg, vstore, vxor, vzeroupper
+from RattleAssembly.State use Size, bytes
+from RattleAssembly.WideNotation use before, vpbroadcast_general, vpcmpu, vpmovm2, vpternlogq, wide
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option
+
+abbrev pub Code : Type 0
+Code = List Instruction
+
+abbrev pub each : ℕ → (ℕ → Code) → Code
+each zero f = []
+each (suc n) f = each n f ++ f n
+
+-- zmm0..7 hold byte totals, 8..11 nibbles, 12..13 pairs, 14..25 temporaries.
+-- zmm26..30 hold the widening masks. zmm31 is the broadcast threshold.
+abbrev pub clear : ℕ → ℕ → Code
+clear first count = each count λ i. let r = first + i in [ wide (vxor size8 r r (vreg r)) ]
+
+abbrev pub mask : ℕ → ℕ → Code
+mask r m = [ mov rax (imm m), vpbroadcast_general size32 r rax ]
+
+abbrev pub mask1 : ℕ
+mask1 = 0x55555555
+
+abbrev pub mask2 : ℕ
+mask2 = 0x33333333
+
+abbrev pub mask4 : ℕ
+mask4 = 0x0f0f0f0f
+
+abbrev pub mask8 : ℕ
+mask8 = 0x00ff00ff
+
+abbrev pub mask16 : ℕ
+mask16 = 0x0000ffff
+
+abbrev pub masks : Code
+masks = mask 26 mask1 ++ mask 27 mask2 ++ mask 28 mask4
+
+-- Read an input once. Shift across bytes, then mask off all incoming bits.
+abbrev pub one : (i : ℕ) → Code
+one i = [ mov rax (mem (at r10 (8 * i))), wide (vmov 14 (vaddress (indexed rax r9 size8 0))),
+    wide (vpsrl size64 15 14 1), wide (vand size8 14 14 (vreg 26)),
+    wide (vand size8 15 15 (vreg 26)), wide (vpadd size8 12 12 (vreg 14)),
+    wide (vpadd size8 13 13 (vreg 15)) ]
+
+abbrev pub split : (first dst count shift mask_reg : ℕ) → Code
+split first dst count shift mask_reg = each count λ i.
+    let a = first + i in
+    let b = dst + i in
+    [ wide (vpsrl size64 14 a shift), wide (vand size8 a a (vreg mask_reg)),
+      wide (vand size8 14 14 (vreg mask_reg)), wide (vpadd size8 b b (vreg a)),
+      wide (vpadd size8 (b + count) (b + count) (vreg 14)) ]
+
+abbrev pub pairs : Code
+pairs = split 12 8 2 2 27
+
+abbrev pub nibbles : Code
+nibbles = split 8 0 4 4 28
+
+abbrev pub fifteen : Code
+fifteen = clear 8 4 ++ each 5 λ j. clear 12 2 ++ each 3 (λ i. one (3 * j + i)) ++ pairs
+
+-- A mask picks bits from the old destination when set, from b otherwise.
+abbrev pub join_table : ℕ
+join_table = 0xe4
+
+-- An optional replacement for the full 15-input group. Every full adder
+-- leaves the parity in a and the majority in b. Register 23 saves old a.
+abbrev pub parity : ℕ
+parity = 0x96
+
+abbrev pub carry : ℕ
+carry = 0xe8
+
+abbrev pub swap_table : ℕ
+swap_table = 0xd8
+
+abbrev pub adder : ℕ → ℕ → ℕ → Code
+adder a b c =
+    [ wide (vmov 23 (vreg a)), vpternlogq a b (vreg c) parity, vpternlogq b 23 (vreg c) carry ]
+
+abbrev pub transpose : ℕ → ℕ → ℕ → ℕ → Code
+transpose a b width m = [ wide (vpsll size64 23 b width), wide (vpsrl size64 24 a width),
+    vpternlogq a 23 (vreg m) join_table, vpternlogq b 24 (vreg m) swap_table ]
+
+abbrev pub fetch : (i r : ℕ) → Code
+fetch i r = [ mov rax (mem (at r10 (8 * i))), wide (vmov r (vaddress (indexed rax r9 size8 0))) ]
+
+pub data Op : Type 0 where
+  read : ℕ → ℕ → Op
+  compress : ℕ → ℕ → ℕ → Op
+
+-- Shared by the assembler and the proof. Registers 8,9,10,11 finish
+-- with weights 1,2,4,8 at every input position.
+abbrev pub plan : List Op
+plan = [ read 0 8, read 1 9, read 2 12, compress 8 9 12, read 3 21, read 4 10, read 5 13,
+    compress 21 10 13, read 6 14, read 7 15, read 8 16, compress 14 15 16, read 9 17, read 10 18,
+    read 11 19, compress 17 18 19, read 12 20, read 13 11, read 14 22, compress 20 11 22,
+    compress 8 21 14, compress 8 17 20, compress 9 10 15, compress 18 11 21, compress 9 18 17,
+    compress 10 11 18 ]
+
+abbrev pub compile : List Op → Code
+compile [] = []
+compile (read i r ∷ ops) = fetch i r ++ compile ops
+compile (compress a b c ∷ ops) = adder a b c ++ compile ops
+
+abbrev pub fast15 : Code
+fast15 =
+    compile plan
+    -- Turn binary planes 8..11 into four interleaved nibble vectors.
+    ++ transpose 8 9 1 26
+    ++ transpose 10 11 1 26
+    ++ transpose 8 10 2 27
+    ++ transpose 9 11 2 27
+
+-- r10 walks the input table, r11 counts inputs left in this block of at most 255.
+abbrev pub count : Code → Code
+count full =
+    clear 0 8
+    ++ [ label 4, cmp r11 (imm 15), jcc below 5 ]
+    ++ full
+    ++ nibbles
+    ++ [ add r10 (imm 120), sub r11 (imm 15), jmp 4, label 5, cmp r11 (imm 0), jcc equal 9 ]
+    ++ clear 8 4
+    ++ [ label 6 ]
+    ++ clear 12 2
+    ++ one 0
+    ++ [ cmp r11 (imm 1), jcc equal 7 ]
+    ++ one 1
+    ++ [ cmp r11 (imm 2), jcc equal 7 ]
+    ++ one 2
+    ++ [ label 7 ]
+    ++ pairs
+    ++ [ cmp r11 (imm 3), jcc below_or_equal 8, sub r11 (imm 3), add r10 (imm 24), jmp 6, label 8 ]
+    ++ nibbles
+    ++ [ label 9 ]
+
+abbrev pub join : ℕ → ℕ → ℕ → Instruction
+join a b m = vpternlogq a b (vreg m) join_table
+
+-- Compare before undoing the split. Each byte is now all ones or all zeros.
+abbrev pub finish : Code
+finish = [ join 0 1 26, join 2 3 26, join 4 5 26, join 6 7 26, join 0 2 27, join 4 6 27,
+    join 0 4 28, wide (vstore (indexed rcx r9 size8 0) 0) ]
+
+abbrev pub compare_bytes : Code
+compare_bytes = each 8 λ i. [ vpcmpu before size8 1 31 (vreg i), vpmovm2 size8 i 1 ]
+
+-- SysV (xs, n, t, dst). One iteration per 64-byte chunk of the 1024-byte result.
+abbrev pub small : Code → Code
+small full =
+    masks
+    ++ [ vpbroadcast_general size8 31 rdx, mov r9 (imm 0), label 3, mov r10 (reg rdi),
+        mov r11 (reg rsi) ]
+    ++ count full
+    ++ compare_bytes
+    ++ finish
+    ++ [ add r9 (imm 64), cmp r9 (imm 1024), jcc below 3, vzeroupper, ret ]
+
+-- For n > 255, r8 points to caller-owned counters, grouped by bit plane.
+-- Each 255-input block traverses all sixteen chunks for cache locality.
+abbrev pub accumulate : Size → (src slot : ℕ) → Code
+accumulate size src slot =
+    let dst = at r8 (64 * slot) in
+    [ wide (vpadd size src src (vaddress dst)), wide (vstore dst src) ]
+
+abbrev pub expand : Bool → (i : ℕ) → Code
+expand large i =
+    [ wide (vand size8 8 i (vreg 29)), wide (vpsrl size16 9 i 8) ]
+    ++ cond large
+        (each 2 λ j.
+          let s = 8 + j in
+          let a = 4 * i + 2 * j in
+          [ wide (vand size8 10 s (vreg 30)), wide (vpsrl size32 11 s 16) ]
+          ++ accumulate size32 10 a
+          ++ accumulate size32 11 (a + 1))
+        (accumulate size16 8 (2 * i) ++ accumulate size16 9 (2 * i + 1))
+
+abbrev pub compare_wide : Size → (i dst : ℕ) → Code
+compare_wide size i dst =
+    [ vpcmpu before size 1 31 (vaddress (at r8 (64 * i))), vpmovm2 size dst 1 ]
+
+abbrev pub reduce : Bool → (i : ℕ) → Code
+reduce large i =
+    cond large
+      (compare_wide size32 (4 * i) i
+        ++ compare_wide size32 (4 * i + 1) 8
+        ++ compare_wide size32 (4 * i + 2) 9
+        ++ compare_wide size32 (4 * i + 3) 10
+        ++ [ join i 8 30, join 9 10 30, join i 9 29 ])
+      (compare_wide size16 (2 * i) i ++ compare_wide size16 (2 * i + 1) 8 ++ [ join i 8 29 ])
+
+abbrev pub big : Bool → Code → Code
+big large full =
+    let size = cond large size32 size16 in
+    let stride = 512 * bytes size in
+    let total = 16 * stride in
+    masks
+    ++ mask 29 mask8
+    ++ mask 30 mask16
+    ++ [ vpbroadcast_general size 31 rdx, mov rax (imm 0) ]
+    ++ clear 0 1
+    ++ [ label 1, wide (vstore (indexed r8 rax size8 0) 0), add rax (imm 64), cmp rax (imm total),
+        jcc below 1, label 2, mov r9 (imm 0), mov rdx (imm 255), label 3, mov r10 (reg rdi),
+        mov r11 (reg rsi), cmp r11 (reg rdx), cmov above r11 (reg rdx) ]
+    ++ count full
+    ++ each 8 (expand large)
+    ++ [ add r8 (imm stride), add r9 (imm 64), cmp r9 (imm 1024), jcc below 3, sub r8 (imm total),
+        add rdi (imm 2040), cmp rsi (imm 255), jcc below_or_equal 10, sub rsi (imm 255), jmp 2,
+        label 10, mov r9 (imm 0), label 11 ]
+    ++ each 8 (reduce large)
+    ++ finish
+    ++ [ add r8 (imm stride), add r9 (imm 64), cmp r9 (imm 1024), jcc below 11, vzeroupper, ret ]
+
+abbrev pub kernels : List (Option (List ℕ))
+kernels = map (assemble true) [ small fifteen, big false fifteen, big true fifteen, small fast15,
+    big false fast15, big true fast15 ]

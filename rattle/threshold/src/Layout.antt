@@ -1,0 +1,66 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Threshold.Assembly use mask1, mask16, mask2, mask4, mask8
+from Threshold.Packing use All, Block, Valid, size8, spec, strict, sum, total
+from native.Bits use test_bit
+from native.Bool use eq_of_all_below, ltb
+from std.Bool use cond, false
+from std.List use List
+from std.Path use refl, ◌≡◌
+
+-- A broadcast repeats the mask every 32 bits. Follow one output bit
+-- backwards through the final three layers of selects.
+abbrev pick : (i mask a b : ℕ) → ℕ
+pick i mask a b = cond (test_bit mask (i % 32)) a b
+
+abbrev pub plane : ℕ → ℕ
+plane i =
+    pick i mask4 (pick i mask2 (pick i mask1 0 1) (pick i mask1 2 3))
+      (pick i mask2 (pick i mask1 4 5) (pick i mask1 6 7))
+
+pub plane-ok : (i : ℕ) → i < 512 → plane i ≡ i % 8
+unfolding test_bit
+plane-ok = eq_of_all_below 512 plane (λ i. i % 8) refl
+
+-- Two widened planes store bytes with even and odd indices. Four planes
+-- are in order 0,2,1,3 within each 32-bit lane.
+abbrev pub from16 : ℕ → ℕ
+from16 i = 2 * (i / 16) + pick i mask8 0 1
+
+abbrev pub from32 : ℕ → ℕ
+from32 i = 4 * (i / 32) + pick i mask8 (pick i mask16 0 2) (pick i mask16 1 3)
+
+pub word-order : (i : ℕ) → i < 512 → from16 i * 8 + plane i ≡ i
+unfolding test_bit
+word-order = eq_of_all_below 512 (λ i. from16 i * 8 + plane i) (λ i. i) refl
+
+pub dword-order : (i : ℕ) → i < 512 → from32 i * 8 + plane i ≡ i
+unfolding test_bit
+dword-order = eq_of_all_below 512 (λ i. from32 i * 8 + plane i) (λ i. i) refl
+
+-- Follow the two shift/select stages of the carry-save transpose backwards.
+-- An origin is encoded as 64 * binary plane + bit position in the input word.
+abbrev pass : (ℕ → ℕ → ℕ) → (width mask reg i : ℕ) → ℕ
+pass src width mask reg i =
+    cond (ltb (reg % (2 * width)) width) (pick i mask (src reg i) (src (reg + width) (i - width)))
+      (pick i mask (src (reg - width) (i + width)) (src reg i))
+
+abbrev route : ℕ → ℕ → ℕ
+route = pass (pass (λ r i. 64 * r + i) 1 mask1) 2 mask2
+
+pub transpose-ok : (r i : ℕ) → r < 4 → i < 64 → route r i ≡ (i % 4) * 64 + (i / 4) * 4 + r
+unfolding test_bit
+transpose-ok r i hr hi =
+    let check =
+      eq_of_all_below 256 (λ j. route (j / 64) (j % 64))
+        (λ j. (j % 64 % 4) * 64 + (j % 64 / 4) * 4 + j / 64) refl (r * 64 + i) omega in
+    let a : (r * 64 + i) / 64 ≡ r = omega in
+    let b : (r * 64 + i) % 64 ≡ i = omega in rw (a, b) at check
+
+-- The threshold model, reading a byte's lists of grouped input bytes.
+pub at-bit : (m t i : ℕ) (blocks : List Block)
+    → All Valid blocks
+    → sum size8 blocks < m
+    → i < 512
+    → cond (ltb t (sum size8 blocks)) (ltb (t % m) (total m blocks (plane i))) false
+      ≡ ltb t (spec blocks (i % 8))
+at-bit m t i blocks ok bound hi = rw (plane-ok i hi) (strict m blocks (i % 8) t ok bound omega)

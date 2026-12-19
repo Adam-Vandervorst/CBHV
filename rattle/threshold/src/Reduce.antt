@@ -1,0 +1,254 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleAssembly.Machine use Memory, performs
+from RattleAssembly.Notation use r8, size16, size32
+from RattleAssembly.State use Registers, Size, bytes, lane, set_mask, set_vector
+from RattleAssembly.Vector use with_bits
+use Threshold.Assembly as A
+from Threshold.Assembly use Code, mask16, mask8
+from Threshold.Bank use Filled, address, first, fits, index, peek, rights, slots, width
+from Threshold.Contract use Call, Valid, answer, job, n, permits, threshold
+from Threshold.Expand use Tags, cursor, tags
+from Threshold.Finish use plane
+from Threshold.Flow use Go, Limit, Path, calc, pure-run
+from Threshold.Lanes use File, compare-bit, compared, rep, select16, select8, tri, tri-bit
+from Threshold.Model use High
+from native.Bits use test_bit
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true
+from std.List use [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev cmp-result : Size → ℕ → Registers → Registers
+cmp-result w v s =
+    set_mask 1 (with_bits (64 / bytes w) λ k. ltb (lane w k (s.vector 31)) (lane w k v)) s
+
+abbrev spread : Size → ℕ → ℕ → Registers → Registers
+spread w v r s = set_vector r (compared w (s.vector 31) v) (cmp-result w v s)
+
+fetch-compare : (c : Call) (l : Bool) (code : Code)
+    → Valid c (width l)
+    → (q slot r : ℕ) (s : Registers) (m : Memory) → s.general r8 ≡ cursor c l q
+    → first l q + slot < slots l
+    → Path
+        (job c (width l) code)
+        (A.compare_wide (width l) slot r)
+        s m
+        (spread (width l) (peek c m (first l q + slot)) r s)
+        m
+fetch-compare c l code v q slot r s m loc hi rest k =
+    let i = first l q + slot in
+    let addr : (s.general r8 + 0 + 64 * slot) % Limit ≡ address c i = omega (fits c l v i hi) in
+    let read-ok : (b : ℕ) → b < 64 → (permits c (width l)).Reads (address c i + b) =
+      λ b hb. inr (rights c l i hi b hb) in
+    performs (cmp-result (width l) (peek c m i) s) m (rw addr read-ok, (rw addr, refl))
+      (performs (spread (width l) (peek c m i) r s) m (refl, refl) k)
+
+abbrev test : Call → Bool → Memory → ℕ → ℕ
+test c l m i = compared (width l) (rep (width l) (threshold c)) (peek c m i)
+
+abbrev blend : ℕ → ℕ → ℕ → ℕ
+blend mask x y = tri A.join_table x y (rep size32 mask)
+
+abbrev merged : Call → Bool → Memory → ℕ → ℕ → ℕ
+merged c false m q r =
+    blend mask8 (test c false m (first false q + 2 * r))
+      (test c false m (first false q + (2 * r + 1)))
+merged c true m q r =
+    let part = test c true m in
+    let base = first true q in
+    blend mask8 (blend mask16 (part (base + 4 * r)) (part (base + (4 * r + 1))))
+      (blend mask16 (part (base + (4 * r + 2))) (part (base + (4 * r + 3))))
+
+lookup16 : (c : Call) (m : Memory)
+    → Valid c size16
+    → Filled c false m (n c)
+    → (q r a i : ℕ) → q < 16
+    → r < 8
+    → a < 2
+    → i < 512
+    → test_bit (test c false m (first false q + (2 * r + a))) i
+      ≡ answer c (64 * q) (8 * (2 * (i / 16) + a) + r)
+lookup16 c m v h q r a i hq hr ha hi =
+    let p = first false q + (2 * r + a) in
+    let e : p / 16 ≡ q = omega in
+    let f : index false p (i / 16) ≡ 8 * (2 * (i / 16) + a) + r = omega in
+    rw (compare-bit size16 (threshold c) (peek c m p) i omega omega omega v.thresholdFits,
+      h p omega (i / 16) omega, f, e)
+
+lookup32 : (c : Call) (m : Memory)
+    → Valid c size32
+    → Filled c true m (n c)
+    → (q r a i : ℕ) → q < 16
+    → r < 8
+    → a < 4
+    → i < 512
+    → test_bit (test c true m (first true q + (4 * r + a))) i
+      ≡ answer c (64 * q) (8 * (4 * (i / 32) + (2 * (a % 2) + a / 2)) + r)
+lookup32 c m v h q r a i hq hr ha hi =
+    let p = first true q + (4 * r + a) in
+    let e : p / 32 ≡ q = omega in
+    let f : index true p (i / 32) ≡ 8 * (4 * (i / 32) + (2 * (a % 2) + a / 2)) + r = omega in
+    rw (compare-bit size32 (threshold c) (peek c m p) i omega omega omega v.thresholdFits,
+      h p omega (i / 32) omega, f, e)
+
+merge-ok : (c : Call) (l : Bool) (m : Memory)
+    → Valid c (width l)
+    → Filled c l m (n c)
+    → (q r i : ℕ) → q < 16
+    → r < 8
+    → i < 512
+    → test_bit (merged c l m q r) i ≡ answer c (64 * q) (8 * (i / 8) + r)
+merge-ok c false m v h q r i hq hr hi =
+    let e : 2 * r ≡ 2 * r + 0 = omega in
+    let cases : (i % 16 < 8) ⊎ (8 ≤ i % 16) = omega in
+    let low = lookup16 c m v h q r 0 i hq hr omega hi in
+    rw (tri-bit _ _ mask8 i hi, select8 i, rw (sym e) at low,
+        lookup16 c m v h q r 1 i hq hr omega hi)
+      (elim cases [
+        | inl lo ↦ let eq : ltb (i % 16) 8 ≡ true = grind_qf in rw eq (ap (answer c (64 * q)) omega)
+        | inr up ↦
+            let eq : ltb (i % 16) 8 ≡ false = grind_qf in rw eq (ap (answer c (64 * q)) omega)
+      ])
+merge-ok c true m v h q r i hq hr hi =
+    let e : 4 * r ≡ 4 * r + 0 = omega in
+    let low = lookup32 c m v h q r 0 i hq hr omega hi in
+    let a : (i % 16 < 8) ⊎ (8 ≤ i % 16) = omega in
+    let b : (i % 32 < 16) ⊎ (16 ≤ i % 32) = omega in
+    rw (tri-bit _ _ mask8 i hi, select8 i, tri-bit _ _ mask16 i hi, tri-bit _ _ mask16 i hi,
+        select16 i, rw (sym e) at low, lookup32 c m v h q r 1 i hq hr omega hi,
+        lookup32 c m v h q r 2 i hq hr omega hi, lookup32 c m v h q r 3 i hq hr omega hi)
+      (elim a [
+        | inl even ↦
+            let eq : ltb (i % 16) 8 ≡ true = grind_qf in
+            rw eq (elim b [
+              | inl lo ↦
+                  let t : ltb (i % 32) 16 ≡ true = grind_qf in rw t (ap (answer c (64 * q)) omega)
+              | inr up ↦
+                  let t : ltb (i % 32) 16 ≡ false = grind_qf in rw t (ap (answer c (64 * q)) omega)
+            ])
+        | inr odd ↦
+            let eq : ltb (i % 16) 8 ≡ false = grind_qf in
+            rw eq (elim b [
+              | inl lo ↦
+                  let t : ltb (i % 32) 16 ≡ true = grind_qf in rw t (ap (answer c (64 * q)) omega)
+              | inr up ↦
+                  let t : ltb (i % 32) 16 ≡ false = grind_qf in rw t (ap (answer c (64 * q)) omega)
+            ])
+      ])
+
+abbrev partial : Call → ℕ → ℕ → File → Type 0
+partial c q r z = (a : ℕ) → a < r → plane z c (64 * q) a
+
+reduce :
+    (c : Call) (l : Bool) (code : Code) (v : Valid c (width l)) (q r : ℕ) (s : Registers)
+    (m : Memory) (rest : Code)
+    → q < 16
+    → r < 8
+    → s.general r8 ≡ cursor c l q
+    → Tags c l s.vector
+    → Filled c l m (n c)
+    → partial c q r s.vector
+    → ((t : Registers)
+        → t.general ≡ s.general
+        → Tags c l t.vector
+        → partial c q (suc r) t.vector
+        → Go (job c (width l) code) rest t m)
+    → Go (job c (width l) code) (A.reduce l r ++ rest) s m
+reduce c false code v q r s m rest hq hr loc masks filled prev cont =
+    let j = job c (width false) code in
+    let t0 = s in
+    let a0 = 2 * r in
+    let p0 = A.compare_wide size16 a0 r in
+    let h0 = fetch-compare c false code v q a0 r t0 m loc omega in
+    let t1 = spread size16 (peek c m (first false q + a0)) r t0 in
+    let a1 = 2 * r + 1 in
+    let p1 = A.compare_wide size16 a1 8 in
+    let h1 = fetch-compare c false code v q a1 8 t1 m loc omega in
+    let t2 = spread size16 (peek c m (first false q + a1)) 8 t1 in
+    let joins = [ A.join r 8 29 ] in
+    let z = calc joins t2 in
+    let ne : (a : ℕ) → 8 ≤ a → eqb a r ≡ false = λ a ha. grind_qf in
+    let diff : (a : ℕ) → 8 ≤ a → eqb r a ≡ false = λ a ha. grind_qf in
+    let self : eqb r r ≡ true = grind_qf in
+    let eq : z.vector r ≡ merged c false m q r =
+      rw (self, diff 8 omega, ne 29 omega, ne 31 omega, masks.1, masks.3) in
+    let kept : High z.vector s.vector = (rw (ne 26 omega), rw (ne 27 omega), rw (ne 28 omega),
+      rw (ne 29 omega), rw (ne 30 omega), rw (ne 31 omega)) in
+    let next : partial c q (suc r) z.vector = λ a ha.
+      let cases : (a ≡ r) ⊎ (a < r) = omega in
+      elim cases [
+        | inl same ↦ rw (same, eq) λ i hi. merge-ok c false m v filled q r i hq hr hi
+        | inr small ↦
+            let unchanged : z.vector a ≡ s.vector a = grind_qf only (small, hr) in
+            rw unchanged (prev a small)
+      ] in
+    h0 (p1 ++ joins ++ rest) (
+      h1 (joins ++ rest) (
+        pure-run j joins t2 m (tt, tt) rest
+          (cont z refl (tags c false s.vector z.vector masks kept) next)))
+reduce c true code v q r s m rest hq hr loc masks filled prev cont =
+    let j = job c (width true) code in
+    let t0 = s in
+    let a0 = 4 * r in
+    let p0 = A.compare_wide size32 a0 r in
+    let h0 = fetch-compare c true code v q a0 r t0 m loc omega in
+    let t1 = spread size32 (peek c m (first true q + a0)) r t0 in
+    let a1 = 4 * r + 1 in
+    let p1 = A.compare_wide size32 a1 8 in
+    let h1 = fetch-compare c true code v q a1 8 t1 m loc omega in
+    let t2 = spread size32 (peek c m (first true q + a1)) 8 t1 in
+    let a2 = 4 * r + 2 in
+    let p2 = A.compare_wide size32 a2 9 in
+    let h2 = fetch-compare c true code v q a2 9 t2 m loc omega in
+    let t3 = spread size32 (peek c m (first true q + a2)) 9 t2 in
+    let a3 = 4 * r + 3 in
+    let p3 = A.compare_wide size32 a3 10 in
+    let h3 = fetch-compare c true code v q a3 10 t3 m loc omega in
+    let t4 = spread size32 (peek c m (first true q + a3)) 10 t3 in
+    let joins = [ A.join r 8 30, A.join 9 10 30, A.join r 9 29 ] in
+    let z = calc joins t4 in
+    let ne : (a : ℕ) → 8 ≤ a → eqb a r ≡ false = λ a ha. grind_qf in
+    let diff : (a : ℕ) → 8 ≤ a → eqb r a ≡ false = λ a ha. grind_qf in
+    let self : eqb r r ≡ true = grind_qf in
+    let eq : z.vector r ≡ merged c true m q r = rw (self, diff 8 omega, diff 9 omega, diff 10 omega,
+      ne 9 omega, ne 10 omega, ne 30 omega, ne 29 omega, ne 31 omega, masks.1, masks.2, masks.3) in
+    let kept : High z.vector s.vector = (rw (ne 26 omega), rw (ne 27 omega), rw (ne 28 omega),
+      rw (ne 29 omega), rw (ne 30 omega), rw (ne 31 omega)) in
+    let next : partial c q (suc r) z.vector = λ a ha.
+      let cases : (a ≡ r) ⊎ (a < r) = omega in
+      elim cases [
+        | inl same ↦ rw (same, eq) λ i hi. merge-ok c true m v filled q r i hq hr hi
+        | inr small ↦
+            let unchanged : z.vector a ≡ s.vector a = grind_qf only (small, hr) in
+            rw unchanged (prev a small)
+      ] in
+    h0 (p1 ++ p2 ++ p3 ++ joins ++ rest) (
+      h1 (p2 ++ p3 ++ joins ++ rest) (
+        h2 (p3 ++ joins ++ rest) (
+          h3 (joins ++ rest) (
+            pure-run j joins t4 m (tt, (tt, (tt, tt))) rest
+              (cont z refl (tags c true s.vector z.vector masks kept) next)))))
+
+pub reduce-all :
+    (r : ℕ) (c : Call) (l : Bool) (code : Code) (v : Valid c (width l)) (q : ℕ) (s : Registers)
+    (m : Memory) (rest : Code)
+    → q < 16
+    → r ≤ 8
+    → s.general r8 ≡ cursor c l q
+    → Tags c l s.vector
+    → Filled c l m (n c)
+    → ((t : Registers)
+        → t.general ≡ s.general
+        → Tags c l t.vector
+        → partial c q r t.vector
+        → Go (job c (width l) code) rest t m)
+    → Go (job c (width l) code) (A.each r (A.reduce l) ++ rest) s m
+reduce-all zero c l code v q s m rest hq hr loc masks filled cont =
+    cont s refl masks λ a ha. absurd omega
+reduce-all (suc r) c l code v q s m rest hq hr loc masks filled cont =
+    rw (append_assoc (A.each r (A.reduce l)) (A.reduce l r) rest) (
+      reduce-all r c l code v q s m (A.reduce l r ++ rest) hq omega loc masks filled
+        λ t g high prev.
+          reduce c l code v q r t m rest hq omega (rw g loc) high filled prev
+            λ u h kept next. cont u (h ∙ g) kept next)
